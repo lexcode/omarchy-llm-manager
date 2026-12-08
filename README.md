@@ -4,13 +4,27 @@ An Omarchy bar widget (`lexcode.llm-manager`) that turns the local `llama-server
 (started by `~/ai/run-qwen4.sh`) on and off, picks which GPU(s) it runs on, and
 tracks how much electricity it uses and what that costs.
 
-It also adds a **Qwen Chat** launcher that opens the chat page, and an
-installer that sets the whole thing up on a fresh PC.
+![The LLM Manager popup open below its bar icon: the model is ready at 53.5 tok/s on both GPUs, drawing 70 W](preview.png)
+
+It also comes with an installer that sets up the server itself (llama.cpp and
+the Qwen4-35B-A3B model) and a **Qwen Chat** launcher for the chat page.
 
 Everything runs on your machine. The server only listens on `127.0.0.1`, so
 nothing on your network can reach it.
 
-## Install on a fresh PC
+## Install
+
+```bash
+omarchy plugin add https://github.com/lexcode/omarchy-llm-manager --enable
+~/.config/omarchy/plugins/lexcode.llm-manager/install.sh
+```
+
+The first line adds the widget to the bar, on the right by default. The
+second sets up the model server it controls. You can run it again at any
+time, because it skips anything that's already done.
+
+If you already run your own `llama-server` on port 8888, you only need the
+first line. The widget picks up a server you started yourself.
 
 ### What you need
 
@@ -31,19 +45,11 @@ finds. If you add a card later:
 
 To check, run `vulkaninfo --summary`. Every card should be listed.
 
-### Install
-
-```bash
-git clone https://github.com/lexcode/omarchy-llm-manager.git ~/code/omarchy-llm-manager
-cd ~/code/omarchy-llm-manager
-./install.sh
-```
-
-`install.sh` does the following. You can safely run it again, because it skips
-anything that's already done:
+### What `install.sh` does
 
 1. Installs packages: `vulkan-icd-loader`, `vulkan-tools`, `python`,
-   `libnotify`, and `vulkan-radeon` if you have an AMD card.
+   `libnotify`, and `vulkan-radeon` if you have an AMD card. This goes through
+   `omarchy pkg add`, so it may ask for your password.
 2. Downloads llama.cpp release **b13072** (the Vulkan build) into
    `~/ai/llama.cpp`.
 3. Downloads the model files (~33 GB) from
@@ -55,8 +61,9 @@ anything that's already done:
    - `mmproj-BF16.gguf`: lets the model read images.
 4. Copies `bin/run-qwen4.sh` to `~/ai/run-qwen4.sh` and `bin/claude-local` to
    `~/.local/bin/claude-local`.
-5. Links this folder to `~/.config/omarchy/plugins/lexcode.llm-manager` and
-   puts the widget on the right of the bar.
+5. Puts the widget on the bar if it isn't there yet. When run from a clone
+   somewhere else, it links that clone into the plugins folder first (see
+   Development).
 6. Adds the **Qwen Chat** launcher (`omarchy webapp install`).
 
 If the brain icon doesn't show up on the bar, run `omarchy restart shell`.
@@ -64,19 +71,30 @@ If the brain icon doesn't show up on the bar, run `omarchy restart shell`.
 **On a different PC:** `amd` and `nvidia` mean `Vulkan0` and `Vulkan1`, which
 is the order on the tested PC. Check yours with
 `~/ai/llama.cpp/llama-server --list-devices`. If it differs, or you have only
-one card, edit the `case` lines in `bin/run-qwen4.sh` and run `./install.sh`
-again. The widget's GPU names are labels in `BarWidget.qml` and
-`i18n/en.json`.
+one card, edit the `case` lines in `bin/run-qwen4.sh` and run `install.sh`
+again. The card names are in `tools/llmctl.py` and `i18n/en.json`.
 
-### Uninstall
+## Update
 
 ```bash
-./uninstall.sh            # keeps the 33 GB of model files
-./uninstall.sh --models   # deletes them too
+omarchy plugin update lexcode.llm-manager
+~/.config/omarchy/plugins/lexcode.llm-manager/install.sh
 ```
 
-Uninstalling leaves the GPU drivers, your energy history and this folder in
-place.
+The second line copies any updated scripts into place and fetches a newer
+llama.cpp if the update moved to one.
+
+## Uninstall
+
+```bash
+~/.config/omarchy/plugins/lexcode.llm-manager/uninstall.sh   # add --models to delete the 33 GB of model files
+omarchy plugin disable lexcode.llm-manager
+omarchy plugin remove lexcode.llm-manager
+```
+
+`uninstall.sh` removes llama.cpp, the scripts and the Qwen Chat launcher. It
+leaves the GPU drivers and your energy history
+(`~/.local/state/lexcode-llm-manager/`) in place.
 
 ## Using it
 
@@ -274,6 +292,7 @@ again.
 | `BarWidget.qml` | Bar pill, popup, polling, auto-stop and keep-awake |
 | `tools/llmctl.py` | Finds the server, starts/stops it, reads GPU power, meters energy |
 | `i18n/en.json` | UI strings |
+| `preview.png` | Screenshot for this README |
 | `install.sh` / `uninstall.sh` | Set everything up on a PC / remove it again |
 | `bin/run-qwen4.sh` | Launch script (reads `LLM_GPUS`, `LLM_CPU_MOE`); installed to `~/ai/run-qwen4.sh` |
 | `bin/claude-local` | Claude Code on the local model; installed to `~/.local/bin/claude-local` |
@@ -285,11 +304,19 @@ again.
 | `~/.local/share/applications/Qwen Chat.desktop` | Launcher entry |
 
 **Edit the scripts in `bin/`, not the installed copies.** Then run
-`./install.sh` to copy them over.
+`install.sh` to copy them over.
 
 ## Development
 
-The plugin lives in `~/code/omarchy-llm-manager` and is symlinked to
+To work on the plugin, clone it outside the plugins folder and let
+`install.sh` link it in:
+
+```bash
+git clone git@github.com:lexcode/omarchy-llm-manager.git ~/code/omarchy-llm-manager
+~/code/omarchy-llm-manager/install.sh
+```
+
+The plugin then lives in `~/code/omarchy-llm-manager` and is symlinked to
 `~/.config/omarchy/plugins/lexcode.llm-manager`. Because of the symlink, saving
 a file does **not** reload it. Run `omarchy restart shell` after an edit.
 `omarchy plugin validate` refuses the symlink, so validate the real folder:
@@ -297,3 +324,7 @@ a file does **not** reload it. Run `omarchy restart shell` after an edit.
 ```bash
 omarchy plugin validate ~/code/omarchy-llm-manager
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
