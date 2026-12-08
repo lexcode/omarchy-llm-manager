@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "id": "lexcode.llm-manager",
+  "name": "LLM Manager",
+  "version": "1.2.0",
+  "author": "lexcode",
+  "license": "MIT",
+  "description": "Start and stop the local llama-server (~/ai/run-qwen4.sh) on one or both GPUs, and see what it costs in electricity.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "LLM Manager",
+    "description": "Turns llama-server on and off, picks the GPUs, and meters its power and electricity cost.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "unitPrice": "0.3727",
+      "currency": "€",
+      "extraWatts": 30,
+      "barLabel": "Watts",
+      "autoStopMinutes": 30,
+      "keepAwake": true
+    },
+    "schema": [
+      {
+        "key": "unitPrice",
+        "type": "string",
+        "label": "Unit price per kWh",
+        "defaultValue": "0.3727",
+        "description": "What one kWh costs you, e.g. 0.3727."
+      },
+      {
+        "key": "currency",
+        "type": "string",
+        "label": "Currency symbol",
+        "defaultValue": "€"
+      },
+      {
+        "key": "extraWatts",
+        "type": "integer",
+        "label": "Unmeasured watts (CPU, RAM, PSU loss)",
+        "min": 0,
+        "max": 300,
+        "step": 5,
+        "defaultValue": 30,
+        "description": "Only the GPUs report their power. This is added on top while the server runs, for the parts that don't."
+      },
+      {
+        "key": "autoStopMinutes",
+        "type": "integer",
+        "label": "Auto-stop after idle (minutes)",
+        "min": 0,
+        "max": 480,
+        "step": 5,
+        "defaultValue": 30,
+        "description": "Stops llama-server when it has answered nothing for this long. 0 turns it off."
+      },
+      {
+        "key": "keepAwake",
+        "type": "boolean",
+        "label": "Keep the PC awake while busy",
+        "defaultValue": true,
+        "description": "Blocks suspend while the model loads, answers, or has answered in the last 2 minutes. The screen still locks as usual."
+      },
+      {
+        "key": "barLabel",
+        "type": "enum",
+        "label": "Bar label while running",
+        "options": [
+          "Watts",
+          "Cost today",
+          "Icon only"
+        ],
+        "defaultValue": "Watts"
+      }
+    ]
+  }
+}

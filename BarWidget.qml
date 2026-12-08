@@ -1,0 +1,523 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// Bar pill for the local llama-server started by ~/ai/run-qwen4.sh.
+//
+// Left click opens a card to start/stop it, pick the GPUs, and read the
+// electricity it has used. Right click starts or stops it straight away.
+//
+// All the real work is in tools/llmctl.py: it finds the server, reads both
+// GPUs' power, and meters energy into a state file, so totals survive a shell
+// reload. This file only polls it: every 3 s while the server runs or the card
+// is open, otherwise a light check every 15 s that only looks for the process
+// (so a server started from a terminal still shows up).
+BarWidget {
+  id: root
+  moduleName: "lexcode.llm-manager"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  readonly property string tool: Qt.resolvedUrl("tools/llmctl.py").toString().replace("file://", "")
+  readonly property real unitPrice: {
+    var p = parseFloat(String(settings && settings.unitPrice !== undefined ? settings.unitPrice : "0.3727").replace(",", "."))
+    return isFinite(p) && p >= 0 ? p : 0.3727
+  }
+  readonly property string currency: settings && settings.currency !== undefined ? String(settings.currency) : "€"
+  readonly property int extraWatts: settings && settings.extraWatts !== undefined ? Number(settings.extraWatts) : 30
+  readonly property int autoStopMinutes: settings && settings.autoStopMinutes !== undefined ? Number(settings.autoStopMinutes) : 30
+  readonly property bool keepAwake: settings && settings.keepAwake !== undefined ? settings.keepAwake === true || settings.keepAwake === "true" : true
+  readonly property string barLabel: settings && settings.barLabel ? String(settings.barLabel) : "Watts"
+
+  property var info: ({ running: false, energy: null, gpus: [] })
+  property bool popupOpen: false
+  property string pending: ""        // "start" | "stop" while an action runs
+  property string chosenMode: ""     // user's pick in the card; "" = follow saved
+  property bool notifyWhenReady: false
+  property double nowMs: Date.now()
+
+  readonly property bool running: info.running === true
+  readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "both")
+  readonly property string phase: {
+    if (pending === "stop") return "stopping"
+    if (!running) return pending === "start" ? "starting" : "off"
+    return info.health || "starting"
+  }
+  readonly property var energy: info.energy || ({ sessionWh: 0, lastSessionWh: 0, todayWh: 0, monthWh: 0, totalWh: 0, week: [] })
+
+  function close() { popupOpen = false }
+
+  function money(wh) {
+    var c = wh / 1000 * unitPrice
+    return currency + Commons.I18n.formatNumber(c, c > 0 && c < 1 ? 3 : 2)
+  }
+  function kwh(wh) {
+    if (wh < 1000) return strings.t("energy.wh").arg(Commons.I18n.formatNumber(wh, 0))
+    return strings.t("energy.kwh").arg(Commons.I18n.formatNumber(wh / 1000, wh < 10000 ? 2 : 1))
+  }
+  function duration(s) {
+    s = Math.max(0, Math.floor(s))
+    var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60)
+    return h > 0 ? h + "h " + m + "m" : (m > 0 ? m + "m" : s + "s")
+  }
+  // Seconds left before auto-stop, or -1 when it doesn't apply.
+  readonly property int autoStopLeft: (running && autoStopMinutes > 0 && info.idleSeconds !== undefined)
+    ? Math.max(0, autoStopMinutes * 60 - info.idleSeconds) : -1
+  // Busy = loading, answering, or answered within the last 2 minutes (so the
+  // gap between an agent's requests doesn't let the PC suspend mid-task).
+  readonly property bool busy: running && (phase === "starting" || phase === "loading"
+    || (info.idleSeconds !== undefined && info.idleSeconds < 120))
+
+  function uptime() {
+    if (!info.startedAt) return ""
+    var s = Math.max(0, Math.floor(nowMs / 1000 - info.startedAt))
+    var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60)
+    return h > 0 ? h + "h " + m + "m" : m + "m"
+  }
+
+  function poll() {
+    if (statusProc.running) return
+    var light = !running && !popupOpen && pending === ""
+    statusProc.command = ["python3", tool, "status", "--extra-watts", String(extraWatts)].concat(light ? ["--light"] : [])
+    statusProc.running = true
+  }
+
+  function act(args) {
+    if (actionProc.running) return
+    actionProc.command = ["python3", tool].concat(args)
+    actionProc.running = true
+  }
+
+  function start() {
+    pending = "start"
+    notifyWhenReady = true
+    act(["start", mode])
+  }
+  function stop() {
+    pending = "stop"
+    notifyWhenReady = false
+    act(["stop"])
+  }
+  function toggle() { if (running) stop(); else start() }
+  function restart() {
+    pending = "start"
+    notifyWhenReady = true
+    actionProc.command = ["sh", "-c", 'python3 "$1" stop && python3 "$1" start "$2"', "sh", tool, mode]
+    actionProc.running = true
+  }
+
+  function pickMode(m) {
+    chosenMode = m
+    if (!running) act(["mode", m])
+  }
+
+  onPopupOpenChanged: if (popupOpen) { nowMs = Date.now(); poll() }
+  Component.onCompleted: poll()
+
+  Process {
+    id: statusProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var parsed
+        try { parsed = JSON.parse(String(text || "")) } catch (e) { return }
+        var wasReady = root.info.health === "ready"
+        root.info = parsed
+        root.nowMs = Date.now()
+        if (root.pending === "start" && parsed.running) root.pending = ""
+        if (root.pending === "stop" && !parsed.running) root.pending = ""
+        if (root.chosenMode !== "" && root.chosenMode === parsed.preferredMode && !parsed.running) root.chosenMode = ""
+        if (root.autoStopMinutes > 0 && parsed.running && parsed.health === "ready" && root.pending === ""
+            && parsed.idleSeconds !== undefined && parsed.idleSeconds >= root.autoStopMinutes * 60) {
+          var w = parsed.watts || 0
+          root.stop()
+          Quickshell.execDetached(["notify-send", "-a", "LLM Manager", "Local LLM",
+                                   strings.t("notify.autostopped").arg(root.autoStopMinutes).arg(root.money(w))])
+        }
+        if (parsed.health === "ready" && !wasReady && root.notifyWhenReady) {
+          root.notifyWhenReady = false
+          Quickshell.execDetached(["notify-send", "-a", "LLM Manager", "-i", "dialog-information",
+                                   "Local LLM", strings.t("notify.ready").arg(parsed.port)])
+        }
+      }
+    }
+  }
+
+  Process {
+    id: actionProc
+    onExited: {
+      root.poll()
+      // A start that dies during loading (out of memory, bad flag) leaves no
+      // process behind; give it a moment, then drop the spinner state.
+      if (root.pending === "start") failCheck.restart()
+    }
+  }
+
+  // Holds a systemd sleep inhibitor for as long as it runs; stopping the
+  // process releases it. Only "sleep": the screen still locks on idle.
+  Process {
+    id: inhibitor
+    running: root.keepAwake && root.busy
+    command: ["systemd-inhibit", "--what=sleep", "--who=LLM Manager",
+              "--why=llama-server is working", "--mode=block", "sleep", "infinity"]
+  }
+
+  Timer {
+    id: failCheck
+    interval: 4000
+    onTriggered: if (root.pending === "start" && !root.running) {
+      root.pending = ""
+      if (root.notifyWhenReady) {
+        root.notifyWhenReady = false
+        Quickshell.execDetached(["notify-send", "-u", "critical", "-a", "LLM Manager", "Local LLM",
+                                 strings.t("notify.failed")])
+      }
+    }
+  }
+
+  Timer {
+    interval: (root.running || root.popupOpen || root.pending !== "") ? 3000 : 15000
+    running: true
+    repeat: true
+    onTriggered: root.poll()
+  }
+
+  IpcHandler {
+    target: root.moduleName
+    function start(): void { root.start() }
+    function stop(): void { root.stop() }
+    function toggle(): void { root.toggle() }
+    function open(): void { root.popupOpen = true }
+    function close(): void { root.popupOpen = false }
+  }
+
+  // ---- bar pill --------------------------------------------------------------
+
+  readonly property color tone: phase === "ready" ? Commons.Color.accent
+    : phase === "error" ? Commons.Color.urgent
+    : phase === "off" ? Commons.Color.muted
+    : (bar ? bar.barForeground : Commons.Color.foreground)
+
+  readonly property string label: {
+    if (!running) return ""
+    if (barLabel === "Icon only") return ""
+    if (barLabel === "Cost today") return money(energy.todayWh)
+    return info.watts !== undefined && info.watts !== null ? Math.round(info.watts) + "W" : ""
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    labelVisible: false
+    hasVisualContent: true
+    fixedWidth: root.vertical ? -1 : pill.implicitWidth + Style.spaceReal(horizontalMargin) * 2
+    fixedHeight: root.vertical ? pill.implicitHeight + Style.spaceReal(verticalPadding) * 2 : -1
+    tooltipText: root.popupOpen ? "" : (root.running
+      ? strings.t("tooltip.on").arg(strings.t("state." + root.phase))
+          .arg(Math.round(root.info.watts || 0)).arg(root.money(root.energy.todayWh))
+      : strings.t("tooltip.off"))
+    onPressed: function(b) {
+      if (b === Qt.RightButton) root.toggle()
+      else root.popupOpen = !root.popupOpen
+    }
+
+    Row {
+      id: pill
+      anchors.centerIn: parent
+      spacing: root.label !== "" ? Style.space(4) : 0
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: "󰧑" // md-brain
+        color: root.tone
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.icon
+        SequentialAnimation on opacity {
+          running: root.phase === "starting" || root.phase === "loading" || root.phase === "stopping"
+          loops: Animation.Infinite
+          onRunningChanged: if (!running) parent.opacity = 1
+          NumberAnimation { to: 0.35; duration: Style.duration(700); easing.type: Easing.InOutSine }
+          NumberAnimation { to: 1; duration: Style.duration(700); easing.type: Easing.InOutSine }
+        }
+      }
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        visible: root.label !== ""
+        textFormat: Text.PlainText
+        text: root.label
+        color: root.tone
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.bodySmall
+      }
+    }
+  }
+
+  // ---- card --------------------------------------------------------------------
+
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+  }
+  component Dim: Label {
+    opacity: 0.65
+    font.pixelSize: Style.font.caption
+  }
+  component Section: Label {
+    text: ""
+    opacity: 0.65
+    font.pixelSize: Style.font.caption
+    font.bold: true
+    font.letterSpacing: 1
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+
+    Column {
+      id: column
+      width: parent.width
+      spacing: Style.space(12)
+
+      // header
+      Row {
+        width: parent.width
+        spacing: Style.space(10)
+        Label {
+          anchors.verticalCenter: parent.verticalCenter
+          text: "󰧑"
+          color: root.tone
+          font.pixelSize: Style.font.display
+        }
+        Column {
+          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - Style.space(50)
+          Label { text: strings.t("title"); font.pixelSize: Style.font.subtitle; font.bold: true }
+          Dim {
+            width: parent.width
+            elide: Text.ElideRight
+            text: {
+              var parts = [strings.t("state." + root.phase)]
+              if (root.running && root.uptime() !== "") parts.push(strings.t("uptime").arg(root.uptime()))
+              if (root.running && root.info.tokensPerSecond)
+                parts.push(strings.t("speed").arg(Commons.I18n.formatNumber(root.info.tokensPerSecond, 1)))
+              return parts.join(" · ")
+            }
+          }
+          Dim {
+            visible: inhibitor.running
+            text: "󰅶 " + strings.t("keepawake.on")
+          }
+          Dim {
+            visible: root.phase === "ready"
+            text: root.autoStopMinutes <= 0 ? strings.t("autostop.off")
+              : root.info.idleSeconds === 0 ? strings.t("autostop.busy")
+              : root.autoStopLeft >= 0 ? strings.t("autostop.in").arg(root.duration(root.autoStopLeft)) : ""
+          }
+        }
+      }
+
+      Dim {
+        width: parent.width
+        visible: !root.running && root.pending === "" && !!root.info.lastError
+        wrapMode: Text.Wrap
+        color: Commons.Color.urgent
+        opacity: 1
+        text: root.info.lastError || ""
+      }
+
+      // actions
+      Row {
+        spacing: Style.space(6)
+        Button {
+          bordered: true
+          iconText: root.running ? "󰓛" : "󰐊"
+          text: strings.t(root.running ? "action.stop" : "action.start")
+          enabled: root.pending === ""
+          opacity: enabled ? 1 : 0.5
+          onClicked: root.toggle()
+        }
+        Button {
+          bordered: true
+          visible: root.phase === "ready"
+          iconText: "󰻞"
+          text: strings.t("action.openChat")
+          onClicked: { Quickshell.execDetached(["xdg-open", "http://127.0.0.1:" + (root.info.port || 8888)]); root.close() }
+        }
+        Button {
+          bordered: true
+          iconText: "󰧭"
+          text: strings.t("action.openLog")
+          onClicked: {
+            Quickshell.execDetached(["xdg-terminal-exec", "--app-id=org.omarchy.llm-log", "--", "tail", "-n", "200", "-F",
+                                     Quickshell.env("HOME") + "/ai/server.log"])
+            root.close()
+          }
+        }
+      }
+
+      // GPUs
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        Section { text: strings.t("gpus").toUpperCase() }
+        ButtonGroup {
+          value: root.mode
+          enabled: root.pending === ""
+          options: [
+            { value: "both", label: strings.t("mode.both") },
+            { value: "amd", label: strings.t("mode.amd") },
+            { value: "nvidia", label: strings.t("mode.nvidia") }
+          ]
+          onChanged: function(v) { root.pickMode(v) }
+        }
+        Row {
+          visible: root.running && root.info.mode && root.mode !== root.info.mode
+          spacing: Style.space(8)
+          Button {
+            bordered: true
+            iconText: "󰑓"
+            text: strings.t("action.restart")
+            enabled: root.pending === ""
+            onClicked: root.restart()
+          }
+        }
+        Repeater {
+          model: root.info.gpus || []
+          Row {
+            width: column.width
+            spacing: Style.space(8)
+            Rectangle {
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(7); height: width; radius: width / 2
+              color: modelData.inUse ? Commons.Color.accent : "transparent"
+              border.color: modelData.inUse ? Commons.Color.accent : Commons.Color.muted
+              border.width: 1
+            }
+            Label { width: Style.space(90); text: modelData.name }
+            Dim {
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(70)
+              text: modelData.watts !== null ? strings.t("power.value").arg(Math.round(modelData.watts)) : "—"
+            }
+            Dim {
+              anchors.verticalCenter: parent.verticalCenter
+              text: modelData.vramTotalMiB
+                ? strings.t("vram").arg(Commons.I18n.formatNumber(modelData.vramUsedMiB / 1024, 1))
+                                   .arg(Commons.I18n.formatNumber(modelData.vramTotalMiB / 1024, 0))
+                : ""
+            }
+          }
+        }
+      }
+
+      // electricity
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        Section { text: strings.t("energy").toUpperCase() }
+
+        Row {
+          visible: root.running && root.info.watts !== undefined && root.info.watts !== null
+          spacing: Style.space(8)
+          Label {
+            text: strings.t("power.value").arg(Math.round(root.info.watts || 0))
+            font.pixelSize: Style.font.title
+            font.bold: true
+          }
+          Dim {
+            anchors.baseline: parent.children[0].baseline
+            text: strings.t("energy.perHour").arg(root.money(root.info.watts || 0))
+          }
+        }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(3)
+          Repeater {
+            model: [
+              { key: root.running ? "energy.session" : "energy.lastSession",
+                wh: root.running ? root.energy.sessionWh : root.energy.lastSessionWh },
+              { key: "energy.today", wh: root.energy.todayWh },
+              { key: "energy.month", wh: root.energy.monthWh },
+              { key: "energy.total", wh: root.energy.totalWh }
+            ]
+            Row {
+              width: column.width
+              Label { width: parent.width * 0.45; text: strings.t(modelData.key) }
+              Dim {
+                width: parent.width * 0.3
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.kwh(modelData.wh)
+              }
+              Label {
+                width: parent.width * 0.25
+                horizontalAlignment: Text.AlignRight
+                text: root.money(modelData.wh)
+                font.bold: true
+              }
+            }
+          }
+        }
+
+        // last 7 days
+        Dim { text: strings.t("energy.week"); topPadding: Style.space(4) }
+        Row {
+          id: week
+          width: parent.width
+          height: Style.space(56)
+          spacing: Style.space(6)
+          readonly property var days: root.energy.week || []
+          readonly property real peak: Math.max.apply(null, days.map(function(d) { return d.wh }).concat([1]))
+          Repeater {
+            model: week.days
+            Column {
+              width: (week.width - week.spacing * 6) / 7
+              anchors.bottom: parent.bottom
+              spacing: Style.space(2)
+              Rectangle {
+                width: parent.width
+                height: Math.max(2, (week.height - Style.space(16)) * modelData.wh / week.peak)
+                radius: Style.space(2)
+                color: index === 6 ? Commons.Color.accent : Commons.Color.muted
+                opacity: modelData.wh > 0 ? 1 : 0.3
+                MouseArea {
+                  id: barHover
+                  anchors.fill: parent
+                  hoverEnabled: true
+                }
+                PanelToolTip {
+                  visible: barHover.containsMouse
+                  text: modelData.date + " · " + root.kwh(modelData.wh) + " · " + root.money(modelData.wh)
+                }
+              }
+              Dim {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: Qt.locale(Commons.I18n.formatLocale).dayName(new Date(modelData.date + "T12:00:00").getDay(), Locale.NarrowFormat)
+              }
+            }
+          }
+        }
+
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          text: strings.t("energy.note").arg(root.extraWatts).arg(root.currency + Commons.I18n.formatNumber(root.unitPrice, 4))
+        }
+      }
+    }
+  }
+}
