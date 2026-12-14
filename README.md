@@ -301,8 +301,13 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
 - **Claude Code:** `claude-local` runs Claude Code against the local server.
   Plain `claude` is not affected. If the server isn't up yet, it tells you to
   start it.
-- **Pi agent:** merge `config/pi-models.json` into the `providers` section of
-  `~/.pi/agent/models.json`, then choose the `llama-cpp` / `local` model. The file describes the default Qwen4 setup (vision, 65536 context). If your server runs a text-only model such as Qwen3, remove `"image"` from `input`; if it runs a smaller context (the log shows it), lower `contextWindow`.
+- **Pi agent:** run `tools/llmctl.py pi --write` to add a `llama-cpp` provider
+  to `~/.pi/agent/models.json` (other providers in the file are kept), then
+  choose the `llama-cpp` / `local` model. The entry is generated from the
+  installed model: images are offered only if it has a vision projector (Qwen4
+  does, Qwen3 doesn't), and `contextWindow` is the context the server is
+  running with, or would start with. Run it again after switching models.
+  Without `--write` it just prints the JSON.
 
 ## Troubleshooting
 
@@ -346,7 +351,7 @@ again.
 | `install.sh` / `uninstall.sh` | Set everything up on a PC / remove it again |
 | `bin/run-llm.sh` | Launch script (calls `llmctl.py run`); installed to `~/ai/run-llm.sh` |
 | `bin/claude-local` | Claude Code on the local model; installed to `~/.local/bin/claude-local` |
-| `config/pi-models.json` | Pi provider for the local server |
+| `llmctl.py pi` | Generates the Pi provider for the installed model (vision only with a projector, the server's real context) |
 | `~/ai/llama.cpp/` | llama.cpp binaries |
 | `~/ai/models/` | Model files |
 | `~/ai/model` | Id of the installed model |

@@ -393,6 +393,20 @@ def build_command(mode, extra=()):
                   "ctx": ctx, "vulkan": vmap, "note": note}
 
 
+# ---------- other tools ------------------------------------------------------
+
+def pi_provider(entry, ctx):
+    """The Pi agent provider for the local server, described from the installed model."""
+    vision = any(f.get("mmproj") for f in entry["files"])
+    return {"providers": {"llama-cpp": {
+        "api": "openai-completions",
+        "apiKey": "local",
+        "baseUrl": f"http://127.0.0.1:{PORT}/v1",
+        "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+        "models": [{"id": "local", "name": entry["name"], "contextWindow": ctx, "maxTokens": 8192,
+                    "input": ["text", "image"] if vision else ["text"], "reasoning": True}]}}}
+
+
 # ---------- report -----------------------------------------------------------
 
 def report():

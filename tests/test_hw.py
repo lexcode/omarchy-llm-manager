@@ -77,6 +77,18 @@ class Modes(unittest.TestCase):
         self.assertEqual(hw.normalize_mode("nvidia", LAPTOP), "cpu")
 
 
+class PiProvider(unittest.TestCase):
+    def model(self, mid):
+        return next(m for m in hw.catalog() if m["id"] == mid)
+
+    def test_vision_only_when_the_model_has_a_projector(self):
+        qwen4 = hw.pi_provider(self.model("qwen4-35b-a3b"), 65536)["providers"]["llama-cpp"]["models"][0]
+        qwen3 = hw.pi_provider(self.model("qwen3-4b"), 32768)["providers"]["llama-cpp"]["models"][0]
+        self.assertEqual(qwen4["input"], ["text", "image"])
+        self.assertEqual(qwen3["input"], ["text"])
+        self.assertEqual((qwen4["contextWindow"], qwen3["contextWindow"]), (65536, 32768))
+
+
 class Plans(unittest.TestCase):
     def test_desktop_keeps_the_tested_setup(self):
         argv, info = build(DESKTOP, 32, "all")

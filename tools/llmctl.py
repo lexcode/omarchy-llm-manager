@@ -8,6 +8,8 @@
   llmctl.py mode MODE                            remember the choice for next start
   llmctl.py hw                                   what this machine has and which model fits
   llmctl.py models                               the catalog, marking the pick for this machine
+  llmctl.py pi [--write]                         Pi agent provider for the installed model (--write merges it
+                                                 into ~/.pi/agent/models.json)
   llmctl.py plan [--model ID]                    the model files the installer should download
 
 MODE is cpu, all, or gpu0, gpu1, ... as listed by `llmctl.py hw`. The set depends on the machine.
@@ -287,6 +289,38 @@ def run(mode, extra):
     os.execv(argv[0], argv)
 
 
+def server_ctx():
+    """Context the running server was started with, or None."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/props", timeout=1) as r:
+            return int(json.load(r)["default_generation_settings"]["n_ctx"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def pi(write):
+    """Pi provider JSON for the installed model: vision only if it has a projector, and the real context."""
+    gl = hw.gpus()
+    entry, _ = hw.pick_model(gl, hw.ram_bytes(), hw.chosen_model_id())
+    ctx = server_ctx() or hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
+    cfg = hw.pi_provider(entry, ctx)
+    if not write:
+        print(json.dumps(cfg, indent=2))
+        return
+    path = os.path.join(HOME, ".pi", "agent", "models.json")
+    try:
+        with open(path) as f:
+            cur = json.load(f)
+    except (OSError, ValueError):
+        cur = {}
+    cur.setdefault("providers", {})["llama-cpp"] = cfg["providers"]["llama-cpp"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(cur, f, indent=2)
+    os.replace(path + ".tmp", path)
+    print(f"wrote llama-cpp ({entry['name']}, context {ctx}) to {path}")
+
+
 def plan(wanted):
     """Lines for install.sh: `model ID NAME-WITH-DASHES`, `repo REPO`, `file PATH SIZE`, `fits yes|no`."""
     gl, ram = hw.gpus(), hw.ram_bytes()
@@ -349,6 +383,8 @@ def main(argv):
         for m in r["catalog"]:
             print(f"{'*' if m['id'] == r['model']['id'] else ' '} {m['id']:20} {m['weightsGiB']:5.1f} GiB  "
                   f"{'fits' if m['fits'] else 'too big':8} {m['name']}")
+    elif cmd == "pi":
+        pi("--write" in argv)
     elif cmd == "plan":
         wanted = argv[argv.index("--model") + 1] if "--model" in argv[:-1] else None
         return plan(wanted)
