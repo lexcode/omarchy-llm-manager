@@ -78,6 +78,25 @@ class PiConfig(unittest.TestCase):
              mock.patch("sys.stderr"):
             llmctl.sync_pi(32768)           # start calls this before launching: must not raise
 
+    def test_user_settings_in_our_provider_survive(self):
+        old = hw.pi_provider(hw.find_model("qwen3-30b-a3b-q3"), 16384)["providers"]["llama-cpp"]
+        old["apiKey"] = "secret"
+        old["models"][0]["maxTokens"] = 4096
+        old["models"].append({"id": "my-extra", "name": "Mine"})
+        with open(self.path, "w") as f:
+            json.dump({"providers": {"llama-cpp": old}}, f)
+        self.assertTrue(llmctl.write_pi(CFG))          # switched to qwen3-4b
+        p = self.read()["providers"]["llama-cpp"]
+        self.assertEqual(p["apiKey"], "secret")
+        self.assertEqual([m["id"] for m in p["models"]], ["qwen3-4b", "my-extra"])   # old catalog model gone
+        llmctl.write_pi(hw.pi_provider(hw.find_model("qwen3-4b"), 8192))
+        p["models"][0]["maxTokens"] = 2048
+        with open(self.path, "w") as f:
+            json.dump({"providers": {"llama-cpp": p}}, f)
+        llmctl.write_pi(hw.pi_provider(hw.find_model("qwen3-4b"), 8192))
+        m = self.read()["providers"]["llama-cpp"]["models"][0]
+        self.assertEqual((m["maxTokens"], m["contextWindow"]), (2048, 8192))
+
     def test_context_comes_from_the_server_only_if_it_runs_this_model(self):
         q4b, q30 = hw.find_model("qwen3-4b"), hw.find_model("qwen3-30b-a3b-q3")
         running = (123, ["llama-server", "-m", "/x/" + os.path.basename(q30["files"][0]["path"])])
@@ -139,6 +158,30 @@ class Status(unittest.TestCase):
         llmctl.remember({"mode": "cpu", "vulkan": {}})
         st = llmctl.read_state()
         self.assertEqual((st["mode"], st["vulkan"]["gpu0"]), ("cpu", "Vulkan1"))
+
+    def test_cpu_fallback_keeps_the_chosen_mode(self):
+        llmctl.remember({"mode": "cpu", "requested": "gpu0", "vulkan": {}})
+        self.assertEqual(llmctl.read_state()["mode"], "gpu0")
+
+
+class Run(unittest.TestCase):
+    def main(self, *args):
+        with mock.patch.object(hw, "gpus", return_value=DESKTOP[:1]), \
+             mock.patch.object(llmctl, "run") as run, \
+             mock.patch("sys.stderr") as err:
+            code = llmctl.main(["llmctl.py", "run", *args])
+        return code, run, "".join(c.args[0] for c in err.write.call_args_list)
+
+    def test_old_keybind_word_is_a_mode_not_a_server_flag(self):
+        code, run, _ = self.main("amd", "--verbose")
+        self.assertEqual(code, 0)
+        run.assert_called_once_with("gpu0", ["--verbose"])
+
+    def test_unknown_mode_is_refused(self):
+        code, run, err = self.main("gpu1")
+        self.assertEqual(code, 2)
+        run.assert_not_called()
+        self.assertIn("available: gpu0, cpu", err)
 
 
 if __name__ == "__main__":

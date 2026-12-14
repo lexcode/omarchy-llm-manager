@@ -35,6 +35,15 @@ while (($#)); do
   esac
 done
 
+# Check --mode now, not after a download that can take an hour.
+if [[ -n "$MODE" ]]; then
+  valid=($("${CTL[@]}" modes | grep -v '^default ' | awk '{print $1}'))
+  if [[ " ${valid[*]} " != *" $MODE "* ]]; then
+    echo "unknown --mode '$MODE'; this machine has: ${valid[*]}" >&2
+    exit 2
+  fi
+fi
+
 say "This machine"
 "${CTL[@]}" models
 

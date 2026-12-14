@@ -23,7 +23,8 @@ LIST_DEVICES = """Available devices:
 LAPTOP_DEVICES = "Available devices:\n  Vulkan0: AMD Radeon Vega 8 Graphics (RADV RAVEN) (15776 MiB, 15119 MiB free)\n"
 
 
-def build(gpus, ram_gib, mode, env=None, model=None):
+def build(gpus, ram_gib, mode, env=None, model=None, on_disk=None):
+    """build_command on a simulated machine. on_disk: model ids downloaded (None = all)."""
     text = LIST_DEVICES if len(gpus) == 2 else LAPTOP_DEVICES if gpus and gpus[0]["integrated"] else ""
     vmap = hw.vulkan_map_or_card_order(gpus, hw.parse_vulkan_devices(text))
     with mock.patch.object(hw, "gpus", return_value=gpus), \
@@ -31,6 +32,7 @@ def build(gpus, ram_gib, mode, env=None, model=None):
          mock.patch.object(hw, "cpu_info", return_value={"name": "x", "threads": 8, "cores": 4}), \
          mock.patch.object(hw, "vulkan_map", return_value=vmap), \
          mock.patch.object(hw, "chosen_model_id", return_value=model), \
+         mock.patch.object(hw, "downloaded", side_effect=lambda e: on_disk is None or e["id"] in on_disk), \
          mock.patch.dict(os.environ, env or {}):
         return hw.build_command(mode)
 
@@ -53,6 +55,13 @@ class Parsing(unittest.TestCase):
         gl = [gpu(0, "amd", "Vega", 512, True), gpu(1, "amd", "RX 7800 XT", 16368)]
         dev = "Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 1 MiB free)\nVulkan1: AMD Radeon Graphics (RADV) (8000 MiB, 1 MiB free)\n"
         self.assertEqual(hw.map_vulkan(gl, hw.parse_vulkan_devices(dev)), {"gpu1": "Vulkan0", "gpu0": "Vulkan1"})
+
+    def test_vendor_words_match_whole_words(self):
+        # "Generation" contains "ati": that must not make an NVIDIA card a candidate for AMD.
+        gl = [gpu(0, "amd", "RX 7600", 8176), gpu(1, "nvidia", "RTX 2000 Ada", 16380)]
+        dev = ("Vulkan0: NVIDIA RTX 2000 Ada Generation (8176 MiB, 1 MiB free)\n"
+               "Vulkan1: AMD Radeon RX 7600 (RADV NAVI33) (16380 MiB, 1 MiB free)\n")
+        self.assertEqual(hw.map_vulkan(gl, hw.parse_vulkan_devices(dev)), {"gpu0": "Vulkan1", "gpu1": "Vulkan0"})
 
     def test_unknown_vram_comes_from_vulkan(self):
         # An NVIDIA card without nvidia-smi, or an Intel Arc: sysfs has no size, Vulkan does.
@@ -107,6 +116,16 @@ class Modes(unittest.TestCase):
         self.assertEqual(hw.normalize_mode("nvidia", DESKTOP), "gpu1")
         self.assertEqual(hw.normalize_mode("amd", LAPTOP), "gpu0")
         self.assertEqual(hw.normalize_mode("nvidia", LAPTOP), "cpu")
+
+    def test_old_vendor_mode_means_the_graphics_card_not_the_apu(self):
+        apu_first = [gpu(0, "amd", "Raphael", 512, True), gpu(1, "amd", "RX 9060 XT", 16304)]
+        self.assertEqual(hw.normalize_mode("amd", apu_first), "gpu1")
+
+    def test_resolve_mode_rejects_words_this_machine_cannot_use(self):
+        self.assertEqual(hw.resolve_mode("both", DESKTOP), "all")
+        self.assertEqual(hw.resolve_mode("both", LAPTOP), "cpu")
+        self.assertIsNone(hw.resolve_mode("gpu1", LAPTOP))
+        self.assertIsNone(hw.resolve_mode("nvidia", LAPTOP))
 
 
 class PiProvider(unittest.TestCase):
@@ -190,8 +209,18 @@ class Plans(unittest.TestCase):
         argv, info = build(LAPTOP, 21.4, "gpu0")        # 30B 3-bit: 12.9 GiB vs 13.4 GiB of GTT
         self.assertEqual((arg(argv, "--device"), info["mode"]), ("none", "cpu"))
         self.assertIn("too big", info["note"])
+        self.assertEqual(info["requested"], "gpu0")      # what gets saved: the choice, not the fallback
         argv, info = build(LAPTOP, 21.4, "gpu0", model="qwen3-4b")
         self.assertEqual((arg(argv, "--device"), info["note"]), ("Vulkan0", ""))
+
+    def test_refuses_a_model_that_is_not_downloaded(self):
+        with self.assertRaises(hw.ModelMissing):
+            build(LAPTOP, 21.4, "cpu", model="qwen3-4b", on_disk={"qwen3-8b"})
+
+    def test_unknown_model_setting_uses_a_downloaded_model(self):
+        _, info = build(LAPTOP, 21.4, "cpu", model="qwen3-8", on_disk={"qwen3-4b"})
+        self.assertEqual(info["model"], "qwen3-4b")
+        self.assertIn("isn't in the catalog", info["note"])
 
     def test_small_machine_gets_a_small_model_and_small_context(self):
         argv, info = build([], 12, "cpu")

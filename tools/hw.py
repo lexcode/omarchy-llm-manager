@@ -38,6 +38,7 @@ VENDORS = {0x1002: "amd", 0x10DE: "nvidia", 0x8086: "intel"}
 VENDOR_WORDS = {"amd": ("amd", "radeon", "ati"),
                 "nvidia": ("nvidia", "geforce", "rtx", "gtx"),
                 "intel": ("intel",)}
+VENDOR_RE = {v: re.compile(r"\b(" + "|".join(ws) + r")\b") for v, ws in VENDOR_WORDS.items()}
 CTX_STEPS = (4096, 8192, 16384, 32768, 65536)
 
 
@@ -308,7 +309,7 @@ def map_vulkan(gpu_list, vdevs):
     """{gpu id: 'VulkanN'}. Matches by vendor name, nearest memory size on ties; discrete cards first."""
     free, out = list(vdevs), {}
     for g in sorted(gpu_list, key=lambda g: g["integrated"]):
-        cands = [d for d in free if any(w in d["name"].lower() for w in VENDOR_WORDS[g["vendor"]])]
+        cands = [d for d in free if VENDOR_RE[g["vendor"]].search(d["name"].lower())]
         if not cands:
             continue
         want = g.get("vramTotalMiB") or 0
@@ -366,17 +367,24 @@ def default_mode(gpu_list):
     return "all" if len(d) >= 2 else d[0]["id"] if d else "cpu"
 
 
+def resolve_mode(word, gpu_list):
+    """A mode id for `word`: one of modes(), or a word a past version saved ('both', 'amd',
+    'nvidia'). None when it means nothing on this machine."""
+    ids = {m["id"] for m in modes(gpu_list)}
+    if word in ids:
+        return word
+    if word == "both":
+        return "all" if "all" in ids else default_mode(gpu_list)
+    # Old 'amd' / 'nvidia' meant the graphics card, so prefer a discrete GPU over an APU.
+    for g in sorted(gpu_list, key=lambda g: g["integrated"]):
+        if word == g["vendor"]:
+            return g["id"]
+    return None
+
+
 def normalize_mode(saved, gpu_list):
     """Accept anything a past version or the user saved; fall back to the machine's default."""
-    ids = {m["id"] for m in modes(gpu_list)}
-    if saved in ids:
-        return saved
-    if saved == "both" and "all" in ids:
-        return "all"
-    for g in gpu_list:                      # old 'amd' / 'nvidia' choices
-        if saved == g["vendor"]:
-            return g["id"]
-    return default_mode(gpu_list)
+    return resolve_mode(saved, gpu_list) or default_mode(gpu_list)
 
 
 def selected(mode, gpu_list):
@@ -479,8 +487,18 @@ def chosen_model_id():
 
 
 def current_model(gpu_list, ram):
-    """(entry, fits) for the model the server will run: LLM_MODEL, ~/ai/model, or the suggestion."""
-    return pick_model(gpu_list, ram, chosen_model_id())
+    """(entry, fits) for the model the server will run: LLM_MODEL or ~/ai/model when it names a
+    catalog entry; otherwise a downloaded model (the best that fits, else the smallest), else
+    the suggestion."""
+    entry = find_model(chosen_model_id() or "")
+    if not entry:
+        have = [m for m in catalog() if downloaded(m)]
+        entry = next((m for m in have if fits(m, gpu_list, ram)), min(have, key=weights, default=None))
+    return pick_model(gpu_list, ram, entry and entry["id"])
+
+
+class ModelMissing(Exception):
+    """The model a start would run isn't downloaded."""
 
 
 def set_model(model_id):
@@ -520,11 +538,16 @@ def build_command(mode, extra=()):
     """The full llama-server argv for `mode` on this machine. Returns (argv, info)."""
     gl = gpus(probe=True)
     ram = ram_bytes()
-    mode = normalize_mode(mode, gl)
+    requested = mode = normalize_mode(mode, gl)
     entry, _ = current_model(gl, ram)
+    if not downloaded(entry):
+        raise ModelMissing(f"{entry['name']} isn't downloaded. Get it with: install.sh --model {entry['id']}")
     ok, note = mode_fit(entry, mode, gl, ram)
+    wanted = chosen_model_id()
+    if wanted and wanted != entry["id"]:
+        note = f"model '{wanted}' isn't in the catalog; using {entry['name']}. " + note
     if igpu_too_small(entry, selected(mode, gl)):
-        mode = "cpu"
+        mode = "cpu"                        # for this start only: the choice stays `requested`
     sel = selected(mode, gl)
     vmap = vulkan_map(gl) if sel else {}
 
@@ -554,7 +577,7 @@ def build_command(mode, extra=()):
     argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
              "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),
              "--alias", alias(entry), "--host", "127.0.0.1", "--port", str(PORT)] + entry["args"] + list(extra)
-    return argv, {"mode": mode, "model": entry["id"], "modelName": entry["name"], "fits": ok,
+    return argv, {"mode": mode, "requested": requested, "model": entry["id"], "modelName": entry["name"], "fits": ok,
                   "ctx": ctx, "vulkan": vmap, "note": note}
 
 

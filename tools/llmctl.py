@@ -303,13 +303,19 @@ def status(extra_watts, light):
 
 
 def remember(info):
-    """Save the mode a start really used, and which VulkanN each GPU was. A CPU-only start
-    doesn't look the cards up, so it keeps the map an earlier start saved."""
+    """Save the mode the user chose (not a one-off CPU fallback), and which VulkanN each GPU
+    was. A CPU-only start doesn't look the cards up, so it keeps the map an earlier start saved."""
     def save(st):
-        st["mode"] = info["mode"]
+        st["mode"] = info.get("requested") or info["mode"]
         if info["vulkan"]:
             st["vulkan"] = info["vulkan"]
     with_state(save)
+
+
+def log_line(text):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as log:
+        log.write(f"=== {datetime.now().isoformat(timespec='seconds')} {text}\n")
 
 
 def start(mode):
@@ -320,7 +326,12 @@ def start(mode):
     if not os.access(hw.LLAMA_SERVER, os.X_OK):
         print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
         sys.exit(1)
-    argv, info = hw.build_command(mode)
+    try:
+        argv, info = hw.build_command(mode)
+    except hw.ModelMissing as e:
+        log_line(f"error: {e}")             # the widget shows the log's last error
+        print(e, file=sys.stderr)
+        sys.exit(1)
     remember(info)
     sync_pi(info["ctx"])
     if os.path.exists(LOG):
@@ -337,7 +348,11 @@ def start(mode):
 
 
 def run(mode, extra):
-    argv, info = hw.build_command(mode, extra)
+    try:
+        argv, info = hw.build_command(mode, extra)
+    except hw.ModelMissing as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
     remember(info)
     if "-c" not in extra and "--ctx-size" not in extra:     # a context passed by hand is a one-off
         sync_pi(info["ctx"])
@@ -367,7 +382,39 @@ def pi_ctx(entry):
         ctx = server_ctx()
         if ctx:
             return ctx
-    return hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
+    try:
+        return hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
+    except hw.ModelMissing:
+        return hw.CTX_STEPS[0]               # nothing to run yet; the next start fixes it
+
+
+def merge_provider(cur, ours):
+    """Pi's llama-cpp provider with what this tool owns brought up to date: baseUrl and the
+    entry for the installed model. Settings the user changed (apiKey, maxTokens, ...) and models
+    they added stay; entries for other catalog models go, since the server only serves one."""
+    out = dict(cur) if isinstance(cur, dict) else {}
+    for k, v in ours.items():
+        if k != "models":
+            out.setdefault(k, v)
+    out["baseUrl"] = ours["baseUrl"]
+    mine = ours["models"][0]
+    catalog_ids = {hw.alias(m) for m in hw.catalog()}
+    models, placed = [], False
+    for m in out.get("models") if isinstance(out.get("models"), list) else []:
+        mid = m.get("id") if isinstance(m, dict) else None
+        if mid == mine["id"]:
+            merged = dict(m)
+            merged.update({k: mine[k] for k in ("id", "name", "contextWindow", "input")})
+            for k, v in mine.items():
+                merged.setdefault(k, v)
+            models.append(merged)
+            placed = True
+        elif mid not in catalog_ids:
+            models.append(m)
+    if not placed:
+        models.insert(0, mine)
+    out["models"] = models
+    return out
 
 
 def write_pi(cfg):
@@ -382,9 +429,10 @@ def write_pi(cfg):
         raise ValueError(f"{PI_MODELS} isn't a JSON object")
     if not isinstance(cur.setdefault("providers", {}), dict):
         raise ValueError(f'"providers" in {PI_MODELS} isn\'t a JSON object')
-    if cur["providers"].get("llama-cpp") == cfg["providers"]["llama-cpp"]:
+    merged = merge_provider(cur["providers"].get("llama-cpp"), cfg["providers"]["llama-cpp"])
+    if cur["providers"].get("llama-cpp") == merged:
         return False
-    cur["providers"]["llama-cpp"] = cfg["providers"]["llama-cpp"]
+    cur["providers"]["llama-cpp"] = merged
     os.makedirs(PI_DIR, exist_ok=True)
     mode = os.stat(PI_MODELS).st_mode & 0o777 if os.path.exists(PI_MODELS) else 0o600
     tmp = PI_MODELS + ".tmp"
@@ -522,7 +570,14 @@ def main(argv):
         start(argv[2] if len(argv) > 2 else "")
     elif cmd == "run":
         rest = argv[2:]
-        mode = rest.pop(0) if rest and rest[0] in mode_ids(hw.gpus()) else os.environ.get("LLM_GPUS", "")
+        mode = os.environ.get("LLM_GPUS", "")
+        if rest and not rest[0].startswith("-"):    # a mode, maybe one an old keybind uses
+            gl = hw.gpus()
+            mode = hw.resolve_mode(rest[0], gl)
+            if not mode:
+                print(f"unknown mode '{rest[0]}'; available: " + ", ".join(mode_ids(gl)), file=sys.stderr)
+                return 2
+            rest.pop(0)
         if rest[:1] == ["--"]:
             rest = rest[1:]
         run(mode or with_state(lambda st: st["mode"]), rest)
