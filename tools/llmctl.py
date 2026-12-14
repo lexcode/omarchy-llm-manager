@@ -2,9 +2,15 @@
 """Backend for the lexcode.llm-manager bar widget.
 
   llmctl.py status [--extra-watts W] [--light]   print one JSON object
-  llmctl.py start [both|amd|nvidia]              launch ~/ai/run-qwen4.sh detached
+  llmctl.py start [MODE]                         launch llama-server detached
+  llmctl.py run [MODE] [-- LLAMA_ARGS...]        run llama-server in the foreground (~/ai/run-llm.sh)
   llmctl.py stop                                 SIGTERM llama-server, SIGKILL after 15 s
-  llmctl.py mode both|amd|nvidia                 remember the GPU choice for next start
+  llmctl.py mode MODE                            remember the choice for next start
+  llmctl.py hw                                   what this machine has and which model fits
+  llmctl.py models                               the catalog, marking the pick for this machine
+  llmctl.py plan [--model ID]                    the model files the installer should download
+
+MODE is cpu, all, or gpu0, gpu1, ... as listed by `llmctl.py hw`. The set depends on the machine.
 
 Energy is metered here, not in QML, so a shell reload never loses a total:
 each `status` call while the server runs adds watts x seconds-since-last-call
@@ -24,14 +30,15 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hw  # noqa: E402
+
 HOME = os.path.expanduser("~")
-SCRIPT = os.path.join(HOME, "ai", "run-qwen4.sh")
 LOG = os.path.join(HOME, "ai", "server.log")
 PORT = 8888
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "lexcode-llm-manager")
 STATE = os.path.join(STATE_DIR, "energy.json")
 MAX_GAP = 60.0
-MODES = ("both", "amd", "nvidia")
 KEEP_DAYS = 400
 
 
@@ -56,15 +63,19 @@ def find_server():
     return None, []
 
 
-def mode_from_args(args):
+def mode_from_args(args, gpu_list, vulkan):
+    """Which run mode a running llama-server is in, from its --device flag."""
     dev = args[args.index("--device") + 1] if "--device" in args else ""
-    if "," in dev:
-        return "both"
-    if dev == "Vulkan0":
-        return "amd"
-    if dev == "Vulkan1":
-        return "nvidia"
-    return "both"
+    if dev == "none":
+        return "cpu"
+    ids = [d for d in dev.split(",") if d]
+    if not ids:
+        return hw.default_mode(gpu_list)
+    by_dev = {v: k for k, v in vulkan.items()}
+    found = [by_dev.get(d) for d in ids]
+    if None in found:
+        return hw.default_mode(gpu_list)
+    return "all" if len(found) > 1 else found[0]
 
 
 def started_at(pid):
@@ -138,47 +149,6 @@ def last_error():
     return ""
 
 
-# ---------- GPUs -------------------------------------------------------------
-
-def read_int(path):
-    try:
-        with open(path) as f:
-            return int(f.read().strip(), 0)
-    except (OSError, ValueError):
-        return None
-
-
-def amd_gpu():
-    for card in sorted(os.listdir("/sys/class/drm")):
-        dev = f"/sys/class/drm/{card}/device"
-        if not re.fullmatch(r"card\d+", card) or read_int(f"{dev}/vendor") != 0x1002:
-            continue
-        watts = None
-        hw = f"{dev}/hwmon"
-        for h in os.listdir(hw) if os.path.isdir(hw) else []:
-            uw = read_int(f"{hw}/{h}/power1_average") or read_int(f"{hw}/{h}/power1_input")
-            if uw is not None:
-                watts = uw / 1e6
-        used, total = read_int(f"{dev}/mem_info_vram_used"), read_int(f"{dev}/mem_info_vram_total")
-        return {"id": "amd", "name": "RX 9060 XT", "watts": watts,
-                "vramUsedMiB": used // 1048576 if used else None,
-                "vramTotalMiB": total // 1048576 if total else None}
-    return {"id": "amd", "name": "RX 9060 XT", "watts": None, "vramUsedMiB": None, "vramTotalMiB": None}
-
-
-def nvidia_gpu():
-    out = {"id": "nvidia", "name": "RTX 3060", "watts": None, "vramUsedMiB": None, "vramTotalMiB": None}
-    try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=power.draw,memory.used,memory.total",
-                            "--format=csv,noheader,nounits", "-i", "0"],
-                           capture_output=True, text=True, timeout=3)
-        w, used, total = [x.strip() for x in r.stdout.strip().split(",")]
-        out.update(watts=float(w), vramUsedMiB=int(used), vramTotalMiB=int(total))
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return out
-
-
 # ---------- state ------------------------------------------------------------
 
 def with_state(fn):
@@ -191,7 +161,7 @@ def with_state(fn):
         except (OSError, ValueError):
             st = {}
         st.setdefault("days", {})
-        st.setdefault("mode", "both")
+        st.setdefault("mode", "")
         result = fn(st)
         tmp = STATE + ".tmp"
         with open(tmp, "w") as f:
@@ -238,48 +208,98 @@ def totals(st):
 
 def status(extra_watts, light):
     pid, args = find_server()
-    out = {"running": bool(pid), "pid": pid, "port": PORT}
+    gpu_list = hw.gpus()
+    snap = with_state(lambda st: {"mode": st["mode"], "vulkan": dict(st.get("vulkan", {}))})
+    out = {"running": bool(pid), "pid": pid, "port": PORT, "modes": hw.modes(gpu_list)}
     if pid:
-        out.update(mode=mode_from_args(args), startedAt=started_at(pid))
+        out.update(mode=mode_from_args(args, gpu_list, snap["vulkan"]), startedAt=started_at(pid))
     if not light:
-        gpus = [amd_gpu(), nvidia_gpu()]
+        gpus = hw.read_live(gpu_list)
         mode = out.get("mode")
+        inuse = {g["id"] for g in hw.selected(mode, gpu_list)} if pid else set()
         for g in gpus:
-            g["inUse"] = bool(pid) and (mode == "both" or mode == g["id"])
+            g["inUse"] = g["id"] in inuse
         out["gpus"] = gpus
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()
+            out["model"] = model_name()
             if out["health"] == "ready":
                 out["idleSeconds"] = idle_seconds(pid)
             measured = [g["watts"] for g in gpus if g["inUse"] and g["watts"] is not None]
-            out["watts"] = (sum(measured) + extra_watts) if measured else None
+            if measured:
+                out["watts"] = sum(measured) + extra_watts
+            elif extra_watts > 0:
+                # No sensor on the parts doing the work (a CPU-only run, or a GPU that
+                # reports nothing): the "unmeasured watts" setting stands in for the whole draw.
+                out["watts"] = extra_watts
+                out["powerEstimated"] = True
+            else:
+                out["watts"] = None
         elif os.path.exists(LOG) and time.time() - os.path.getmtime(LOG) < 120:
             out["lastError"] = last_error()
 
     def update(st):
         if not light:
             meter(st, pid, out.get("watts"))
-        out["preferredMode"] = st["mode"]
+        out["preferredMode"] = hw.normalize_mode(st["mode"], gpu_list)
         out["energy"] = totals(st)
     with_state(update)
     print(json.dumps(out))
 
 
+def model_name():
+    try:
+        return hw.pick_model(hw.gpus(), hw.ram_bytes(), hw.chosen_model_id())[0]["name"]
+    except (OSError, ValueError, KeyError):
+        return "Local LLM"
+
+
 def start(mode):
     if find_server()[0]:
         return
-    if mode not in MODES:
+    if not mode:
         mode = with_state(lambda st: st["mode"])
-    with_state(lambda st: st.__setitem__("mode", mode))
+    if not os.access(hw.LLAMA_SERVER, os.X_OK):
+        print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
+        sys.exit(1)
+    argv, info = hw.build_command(mode)
+    with_state(lambda st: st.update(mode=info["mode"], vulkan=info["vulkan"]))
     if os.path.exists(LOG):
         os.replace(LOG, LOG + ".1")
-    env = dict(os.environ, LLM_GPUS=mode)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "ab") as log:
-        log.write(f"=== {datetime.now().isoformat(timespec='seconds')} start ({mode}) ===\n".encode())
+        log.write(f"=== {datetime.now().isoformat(timespec='seconds')} start ({info['mode']}, {info['modelName']}, ctx {info['ctx']}) ===\n".encode())
+        if info["note"]:
+            log.write(f"note: {info['note']}\n".encode())
+        if not info["fits"]:
+            log.write(b"warning: this model is larger than the memory this machine can spare.\n")
+        log.write(("+ " + " ".join(argv) + "\n").encode())
         log.flush()
-        subprocess.Popen([SCRIPT], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                          start_new_session=True, cwd=HOME)
+
+
+def run(mode, extra):
+    argv, info = hw.build_command(mode, extra)
+    with_state(lambda st: st.update(mode=info["mode"], vulkan=info["vulkan"]))
+    print(f"{info['modelName']} on {info['mode']}, context {info['ctx']}", file=sys.stderr)
+    os.execv(argv[0], argv)
+
+
+def plan(wanted):
+    """Lines for install.sh: `model ID NAME-WITH-DASHES`, `repo REPO`, `file PATH SIZE`, `fits yes|no`."""
+    gl, ram = hw.gpus(), hw.ram_bytes()
+    entry, ok = hw.pick_model(gl, ram, wanted)
+    if wanted and entry["id"] != wanted:
+        print(f"unknown model '{wanted}'; known: " + ", ".join(m["id"] for m in hw.catalog()), file=sys.stderr)
+        return 2
+    print("model", entry["id"], entry["name"].replace(" ", "_"))
+    print("repo", entry["repo"])
+    print("fits", "yes" if ok else "no")
+    for f in entry["files"]:
+        print("file", f["path"], f["size"])
+    return 0
 
 
 def stop():
@@ -306,10 +326,32 @@ def main(argv):
         status(extra, "--light" in argv)
     elif cmd == "start":
         start(argv[2] if len(argv) > 2 else "")
+    elif cmd == "run":
+        rest = argv[2:]
+        known = {m["id"] for m in hw.modes(hw.gpus())}
+        mode = rest.pop(0) if rest and rest[0] in known else os.environ.get("LLM_GPUS", "")
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        run(mode or with_state(lambda st: st["mode"]), rest)
     elif cmd == "stop":
         stop()
-    elif cmd == "mode" and len(argv) > 2 and argv[2] in MODES:
+    elif cmd == "mode" and len(argv) > 2:
+        gl = hw.gpus()
+        if argv[2] not in {m["id"] for m in hw.modes(gl)}:
+            print("unknown mode; available: " + ", ".join(m["id"] for m in hw.modes(gl)), file=sys.stderr)
+            return 2
         with_state(lambda st: st.__setitem__("mode", argv[2]))
+    elif cmd == "hw":
+        print(json.dumps(hw.report(), indent=2))
+    elif cmd == "models":
+        r = hw.report()
+        print(f"{r['cpu']['cores']} cores, {r['ramGiB']} GiB RAM, {len(r['gpus'])} GPU(s); room for {r['capacityGiB']} GiB of model")
+        for m in r["catalog"]:
+            print(f"{'*' if m['id'] == r['model']['id'] else ' '} {m['id']:20} {m['weightsGiB']:5.1f} GiB  "
+                  f"{'fits' if m['fits'] else 'too big':8} {m['name']}")
+    elif cmd == "plan":
+        wanted = argv[argv.index("--model") + 1] if "--model" in argv[:-1] else None
+        return plan(wanted)
     else:
         print(__doc__, file=sys.stderr)
         return 2

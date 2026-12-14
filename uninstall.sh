@@ -4,12 +4,12 @@
 set -euo pipefail
 
 omarchy webapp remove "Qwen Chat" || true
-rm -f "$HOME/ai/run-qwen4.sh" "$HOME/.local/bin/claude-local"
+rm -f "$HOME/ai/run-llm.sh" "$HOME/ai/run-qwen4.sh" "$HOME/ai/model" "$HOME/.local/bin/claude-local"
 rm -rf "$HOME/ai/llama.cpp"
 if [[ "${1:-}" == "--models" ]]; then
   rm -rf "$HOME/ai/models"
 else
-  echo "Model files kept in ~/ai/models (run with --models to delete them, ~33 GB)."
+  echo "Model files kept in ~/ai/models (run with --models to delete them)."
 fi
 
 PLUGIN="$HOME/.config/omarchy/plugins/lexcode.llm-manager"

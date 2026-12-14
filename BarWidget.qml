@@ -42,7 +42,7 @@ BarWidget {
   property double nowMs: Date.now()
 
   readonly property bool running: info.running === true
-  readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "both")
+  readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "")
   readonly property string phase: {
     if (pending === "stop") return "stopping"
     if (!running) return pending === "start" ? "starting" : "off"
@@ -141,7 +141,7 @@ BarWidget {
         if (parsed.health === "ready" && !wasReady && root.notifyWhenReady) {
           root.notifyWhenReady = false
           Quickshell.execDetached(["notify-send", "-a", "LLM Manager", "-i", "dialog-information",
-                                   "Local LLM", strings.t("notify.ready").arg(parsed.port)])
+                                   "Local LLM", strings.t("notify.ready").arg(parsed.model || strings.t("title")).arg(parsed.port)])
         }
       }
     }
@@ -376,11 +376,12 @@ BarWidget {
         ButtonGroup {
           value: root.mode
           enabled: root.pending === ""
-          options: [
-            { value: "both", label: strings.t("mode.both") },
-            { value: "amd", label: strings.t("mode.amd") },
-            { value: "nvidia", label: strings.t("mode.nvidia") }
-          ]
+          // The choices come from the machine: "all" only with two or more discrete GPUs,
+          // one per GPU, and "cpu" always.
+          options: (root.info.modes || []).map(function(m) {
+            return { value: m.id,
+                     label: m.id === "all" ? strings.t("mode.all") : m.id === "cpu" ? strings.t("mode.cpu") : m.name }
+          })
           onChanged: function(v) { root.pickMode(v) }
         }
         Row {
@@ -515,7 +516,8 @@ BarWidget {
         Dim {
           width: parent.width
           wrapMode: Text.Wrap
-          text: strings.t("energy.note").arg(root.extraWatts).arg(root.currency + Commons.I18n.formatNumber(root.unitPrice, 4))
+          text: strings.t(root.info.powerEstimated ? "energy.note.estimated" : "energy.note")
+                  .arg(root.extraWatts).arg(root.currency + Commons.I18n.formatNumber(root.unitPrice, 4))
         }
       }
     }

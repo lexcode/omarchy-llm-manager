@@ -1,13 +1,16 @@
 # LLM Manager
 
 An Omarchy bar widget (`lexcode.llm-manager`) that turns the local `llama-server`
-(started by `~/ai/run-qwen4.sh`) on and off, picks which GPU(s) it runs on, and
-tracks how much electricity it uses and what that costs.
+(started by `~/ai/run-llm.sh`) on and off, picks which GPU(s) or the CPU it runs
+on, and tracks how much electricity it uses and what that costs.
 
 ![The LLM Manager popup open below its bar icon: the model is ready at 53.5 tok/s on both GPUs, drawing 70 W](preview.png)
 
 It also comes with an installer that sets up the server itself (llama.cpp and
-the Qwen4-35B-A3B model) and a **Qwen Chat** launcher for the chat page.
+a Qwen model chosen to fit the machine) and a **Qwen Chat** launcher for the
+chat page. Nothing is tied to one PC: it looks at the CPU, RAM and GPUs it finds,
+so the same install works on a two-GPU desktop and on a laptop with only an
+integrated GPU. See [Hardware, models and run modes](#hardware-models-and-run-modes).
 
 Everything runs on your machine. The server only listens on `127.0.0.1`, so
 nothing on your network can reach it.
@@ -28,17 +31,21 @@ first line. The widget picks up a server you started yourself.
 
 ### What you need
 
-| | Tested setup | Minimum |
+| | Tested setups | Minimum |
 |---|---|---|
 | OS | Omarchy (Arch + Hyprland) | Omarchy |
-| GPUs | AMD RX 9060 XT 16 GB + NVIDIA RTX 3060 12 GB | ~28 GB of VRAM across your cards, or one 12 GB+ card in single-GPU mode |
-| RAM | 32 GB | 32 GB |
-| Disk | | ~35 GB free in `~/ai` |
+| Desktop | AMD RX 9060 XT 16 GB + NVIDIA RTX 3060 12 GB, 32 GB RAM | |
+| Laptop | Ryzen 5 3500U (Vega 8 iGPU only), 21 GB RAM, CPU mode | |
+| Memory | | 8 GB of RAM runs the 4B model, about 20 GB the 30B-A3B |
+| Disk | | 3 to 35 GB free in `~/ai`, depending on the model |
+
+The installer picks the biggest model in `config/models.json` that fits your
+RAM plus the VRAM of any discrete GPU. A GPU is **not** required.
 
 **GPU drivers.** The Omarchy installer already sets up drivers for any card it
 finds. If you add a card later:
 
-- AMD: `install.sh` adds `vulkan-radeon` itself.
+- AMD / Intel: `install.sh` adds `vulkan-radeon` / `vulkan-intel` itself.
 - NVIDIA: install the driver first. On the tested PC that's
   `nvidia-open-dkms` and `nvidia-utils`. See the
   [Arch wiki](https://wiki.archlinux.org/title/NVIDIA). Reboot afterwards.
@@ -47,32 +54,30 @@ To check, run `vulkaninfo --summary`. Every card should be listed.
 
 ### What `install.sh` does
 
-1. Installs packages: `vulkan-icd-loader`, `vulkan-tools`, `python`,
-   `libnotify`, and `vulkan-radeon` if you have an AMD card. This goes through
-   `omarchy pkg add`, so it may ask for your password.
-2. Downloads llama.cpp release **b13072** (the Vulkan build) into
+1. Prints what it found (cores, RAM, GPUs) and which models fit
+   (`./install.sh --list` does only this).
+2. Installs packages: `vulkan-icd-loader`, `vulkan-tools`, `python`,
+   `libnotify`, plus `vulkan-radeon` or `vulkan-intel` if you have that GPU.
+   This goes through `omarchy pkg add`, so it may ask for your password.
+3. Downloads llama.cpp release **b13072** (the Vulkan build) into
    `~/ai/llama.cpp`.
-3. Downloads the model files (~33 GB) from
-   [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
-   into `~/ai/models`. If a download is interrupted, run the script again and
-   it picks up where it stopped.
-   - `UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` and
-     `-00002-of-00002.gguf`: the model.
-   - `mmproj-BF16.gguf`: lets the model read images.
-4. Copies `bin/run-qwen4.sh` to `~/ai/run-qwen4.sh` and `bin/claude-local` to
+4. Downloads the chosen model into `~/ai/models` (2.5 to 33 GB). If a
+   download is interrupted, run the script again and it picks up where it
+   stopped. `./install.sh --model qwen3-8b` forces a specific one. The choice
+   is saved in `~/ai/model`.
+5. Copies `bin/run-llm.sh` to `~/ai/run-llm.sh` and `bin/claude-local` to
    `~/.local/bin/claude-local`.
-5. Puts the widget on the bar if it isn't there yet. When run from a clone
+6. Puts the widget on the bar if it isn't there yet. When run from a clone
    somewhere else, it links that clone into the plugins folder first (see
    Development).
-6. Adds the **Qwen Chat** launcher (`omarchy webapp install`).
+7. Adds the **Qwen Chat** launcher (`omarchy webapp install`).
 
 If the brain icon doesn't show up on the bar, run `omarchy restart shell`.
 
-**On a different PC:** `amd` and `nvidia` mean `Vulkan0` and `Vulkan1`, which
-is the order on the tested PC. Check yours with
-`~/ai/llama.cpp/llama-server --list-devices`. If it differs, or you have only
-one card, edit the `case` lines in `bin/run-qwen4.sh` and run `install.sh`
-again. The card names are in `tools/llmctl.py` and `i18n/en.json`.
+**On a different PC:** nothing to edit. Cards, their `VulkanN` names, the
+model and the context size are all worked out when the server starts. If you
+want to check what it decided, run `tools/llmctl.py hw` or look at the first
+lines of `~/ai/server.log`.
 
 ## Update
 
@@ -87,7 +92,7 @@ llama.cpp if the update moved to one.
 ## Uninstall
 
 ```bash
-~/.config/omarchy/plugins/lexcode.llm-manager/uninstall.sh   # add --models to delete the 33 GB of model files
+~/.config/omarchy/plugins/lexcode.llm-manager/uninstall.sh   # add --models to delete the downloaded model files
 omarchy plugin disable lexcode.llm-manager
 omarchy plugin remove lexcode.llm-manager
 ```
@@ -115,8 +120,9 @@ shows the current power draw (or today's cost, or nothing; see settings).
 - **Start / Stop**, **Open chat** (the llama.cpp web UI at
   `http://127.0.0.1:8888`, shown when ready) and **Log** (opens a terminal
   following `~/ai/server.log`).
-- **GPUs:** pick *Both*, *RX 9060 XT* or *RTX 3060*. Each card shows its power
-  in watts, its VRAM use, and a filled dot when the server is using it. A
+- **Run on:** the choices depend on the machine: *All GPUs* (only with two or
+  more discrete GPUs), one entry per GPU, and *CPU only*. Each card shows its
+  power in watts, its memory use, and a filled dot when the server is using it. A
   new choice applies the next time the server starts. If it's running, a
   **Restart to apply** button appears.
 - **Electricity:** the power draw right now and its cost per hour, then energy
@@ -126,39 +132,74 @@ shows the current power draw (or today's cost, or nothing; see settings).
 You get a notification when the model is ready, if it dies while starting, or
 when auto-stop shuts it down.
 
-## GPU modes
+## Hardware, models and run modes
 
-`run-qwen4.sh` reads the `LLM_GPUS` environment variable, which the widget
-sets on start:
+`tools/llmctl.py hw` prints what the widget sees, and `llmctl.py models` shows
+which catalog models fit. The server's command line is built from that every
+time it starts, so nothing needs editing when you change PCs or add a card.
 
-| Mode     | `LLM_GPUS` | llama.cpp flags                                   | Measured speed | VRAM used        |
-|----------|------------|---------------------------------------------------|----------------|------------------|
-| Both     | `both` (or unset) | `--device Vulkan0,Vulkan1 --tensor-split 52,48` | ~55 tok/s   | 14.7 + 9.5 GB    |
-| RX 9060 XT | `amd`    | `--device Vulkan0 --n-cpu-moe 23`                 | ~27.6 tok/s    | 14.9 of 16 GB    |
-| RTX 3060 | `nvidia`   | `--device Vulkan1 --n-cpu-moe 25`                 | ~21.8 tok/s    | 11.4 of 12 GB    |
+**Run modes** (`llmctl.py start MODE`, `~/ai/run-llm.sh MODE`):
 
-Vulkan0 is the RX 9060 XT and Vulkan1 is the RTX 3060
-(`~/ai/llama.cpp/llama-server --list-devices`).
+| Mode | Meaning | Offered when |
+|------|---------|--------------|
+| `all` | Every discrete GPU, split by VRAM | Two or more discrete GPUs |
+| `gpu0`, `gpu1`, ... | One GPU, in card order | One entry per GPU found |
+| `cpu` | No GPU offload (`--device none`) | Always |
 
-**Single-GPU mode.** The model doesn't fit on one card, so the mixture-of-experts
-(MoE) weights of the first N layers stay in system RAM. llama.cpp's automatic
-`--fit` can't work this out on its own, because the script's
-`-ot per_layer_token_embd=CPU` flag switches it off. That's why N is set by
-hand. Override it with `LLM_CPU_MOE` if you change context size or model: a
-lower N is faster but uses more VRAM. The RX 9060 XT also drives the display,
-so leave it about 1 GB of headroom.
+The default is `all` with two or more discrete GPUs, the one discrete GPU if
+there is exactly one, and `cpu` otherwise. A GPU counts as **integrated** (an
+APU's Vega, an Intel iGPU) when AMD reports under 3 GB of dedicated VRAM, or
+for Intel when it isn't an Arc. Integrated GPUs share system RAM, so they
+add nothing to the memory budget and are never chosen by default; try one with
+`gpu0` and compare tok/s with `cpu`.
 
-Running `run-qwen4.sh` with no `LLM_GPUS` behaves exactly like the original
-script. A copy of the original is at `~/ai/run-qwen4.sh.bak`.
+Old saved choices keep working: `both` becomes `all`, and `amd` / `nvidia`
+become that vendor's first GPU (or the default if you no longer have one).
+`LLM_GPUS=cpu ~/ai/run-llm.sh` also still works.
+
+**Choosing a model.** `config/models.json` lists models best first. The first
+one where `weights x 1.1 + 1 GiB` fits in `(RAM - 3 GiB) + discrete VRAM`
+wins. MoE models can spill experts into RAM, which is why a 24 GB card on a
+16 GB PC still counts. Add your own entry there to try another model.
+
+| Machine | Picked |
+|---------|--------|
+| 2 GPUs (28 GB VRAM) + 32 GB RAM | Qwen4 35B-A3B, 4-bit |
+| 21 GB RAM, no discrete GPU | Qwen3 30B-A3B, 3-bit |
+| 12 GB RAM, no discrete GPU | Qwen3 8B |
+| 8 GB RAM, no discrete GPU | Qwen3 4B |
+
+**Context size** is picked from the memory left after the model (4k to 64k
+tokens), using the model's KV-cache cost per token.
+
+**Single-GPU offload.** For models without a `cpu_moe_curve`, llama.cpp's own
+`--fit` decides what goes on the GPU. Qwen4 uses `-ot per_layer_token_embd=CPU`,
+which switches `--fit` off, so its `--n-cpu-moe` comes from the measured curve
+in the catalog (12 GiB card: 25, 16 GiB: 23, 24 GiB and up: 0), the values
+tested on the RX 9060 XT and RTX 3060 (~27.6 and ~21.8 tok/s alone, ~55 on
+both).
+
+**Overrides.** Put `KEY=VALUE` lines in `~/ai/llm.env` (or export them):
+
+| Key | Effect |
+|-----|--------|
+| `LLM_MODEL` | Model id from the catalog, instead of the saved one |
+| `LLM_CTX` | Context size in tokens |
+| `LLM_THREADS` | CPU threads for generation (default: physical cores) |
+| `LLM_CPU_MOE` | `--n-cpu-moe` for models that have a curve |
+| `LLM_TENSOR_SPLIT` | e.g. `52,48`. The default split is proportional to VRAM, which can overfill a card that also drives the display |
 
 ## Electricity metering
 
-- Each GPU reports its own power: the RX 9060 XT through amdgpu's
-  `power1_average` in sysfs, the RTX 3060 through `nvidia-smi`.
+- Each GPU reports its own power: AMD through amdgpu's `power1_average` in
+  sysfs (when the card has it), NVIDIA through `nvidia-smi`.
 - While the server runs, the widget counts the full draw of each card in use,
   including its normal idle draw. It adds a fixed **unmeasured watts** figure
   (default 30 W) for the CPU, RAM and power-supply losses, because the CPU's
-  power counter (RAPL) can't be read without root.
+  power counter (RAPL) can't be read without root. In `cpu` mode nothing is
+  measured, so that figure is the whole estimate and the popup says so. Set it
+  to what your machine really pulls under load (roughly 15 to 25 W for a
+  laptop, 60 to 120 W for a desktop) for sensible costs.
 - Energy is added up every 3 s (the average of two readings × the time between
   them). A gap of more than 60 s, such as the shell being stopped or the PC
   asleep, is skipped rather than guessed.
@@ -219,9 +260,11 @@ omarchy-shell lexcode.llm-manager start | stop | toggle | open | close
 
 # The helper directly
 tools/llmctl.py status [--extra-watts W] [--light]   # JSON status
-tools/llmctl.py start [both|amd|nvidia]
+tools/llmctl.py start [MODE]                         # cpu, all, gpu0, gpu1, ...
 tools/llmctl.py stop                                 # SIGTERM, SIGKILL after 15 s
-tools/llmctl.py mode both|amd|nvidia                 # GPU choice for next start
+tools/llmctl.py mode MODE                            # choice for next start
+tools/llmctl.py hw                                   # what this machine has
+tools/llmctl.py models                               # the catalog and the pick
 ```
 
 `start` moves the previous log to `~/ai/server.log.1` and starts the server
@@ -244,9 +287,9 @@ o.bind("SUPER + SHIFT + Q", "Qwen Chat", { webapp = "http://127.0.0.1:8888/", fo
 ## Without the widget
 
 ```bash
-~/ai/run-qwen4.sh                    # both GPUs; Ctrl+C stops it
-LLM_GPUS=amd ~/ai/run-qwen4.sh       # one card
-~/ai/run-qwen4.sh -c 32768           # extra flags go straight to llama-server
+~/ai/run-llm.sh                      # saved or default mode; Ctrl+C stops it
+~/ai/run-llm.sh cpu                  # a mode: cpu, all, gpu0, gpu1, ...
+~/ai/run-llm.sh cpu -c 8192          # anything after the mode goes to llama-server
 ```
 
 It's ready when the log shows `listening on http://127.0.0.1:8888`.
@@ -259,7 +302,7 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
   Plain `claude` is not affected. If the server isn't up yet, it tells you to
   start it.
 - **Pi agent:** merge `config/pi-models.json` into the `providers` section of
-  `~/.pi/agent/models.json`, then choose the `llama-cpp` / `qwen4` model.
+  `~/.pi/agent/models.json`, then choose the `llama-cpp` / `local` model. Its `contextWindow` is fixed in that file, so lower it if your server runs a smaller context (the log shows it).
 
 ## Troubleshooting
 
@@ -267,8 +310,12 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
   loading. Start it from the widget and wait for *Ready*.
 - **Stuck on "Loading model", or the server dies while starting:** open
   **Log** in the widget (or read `~/ai/server.log`). Usually this means a
-  card is out of memory. Close games and other GPU apps, or raise
-  `LLM_CPU_MOE` in single-GPU mode.
+  card or the RAM is out of memory. Close games and other GPU apps, raise
+  `LLM_CPU_MOE`, set a smaller `LLM_CTX`, or pick a smaller model with
+  `./install.sh --model ID`. The first lines of the log show the exact command.
+- **The wrong card is used, or `Vulkan0` isn't what you expect:** the widget
+  matches cards to `~/ai/llama.cpp/llama-server --list-devices` by vendor name
+  and memory size. Compare that output with `llmctl.py hw`.
 - **A GPU shows no watts, or is missing:** `vulkaninfo --summary` and
   `nvidia-smi` should both list it. A missing NVIDIA card usually means its
   driver isn't installed, or the PC hasn't been rebooted since it was.
@@ -291,16 +338,21 @@ again.
 | `manifest.json` | Plugin manifest and settings schema |
 | `BarWidget.qml` | Bar pill, popup, polling, auto-stop and keep-awake |
 | `tools/llmctl.py` | Finds the server, starts/stops it, reads GPU power, meters energy |
+| `tools/hw.py` | Detects CPU, RAM and GPUs; picks the model; builds the llama-server command |
+| `config/models.json` | The models the installer can choose from |
+| `tests/test_hw.py` | Simulates other machines against the planner (`python3 -m unittest discover -s tests`) |
 | `i18n/en.json` | UI strings |
 | `preview.png` | Screenshot for this README |
 | `install.sh` / `uninstall.sh` | Set everything up on a PC / remove it again |
-| `bin/run-qwen4.sh` | Launch script (reads `LLM_GPUS`, `LLM_CPU_MOE`); installed to `~/ai/run-qwen4.sh` |
+| `bin/run-llm.sh` | Launch script (calls `llmctl.py run`); installed to `~/ai/run-llm.sh` |
 | `bin/claude-local` | Claude Code on the local model; installed to `~/.local/bin/claude-local` |
 | `config/pi-models.json` | Pi provider for the local server |
 | `~/ai/llama.cpp/` | llama.cpp binaries |
-| `~/ai/models/` | Model files (~33 GB) |
+| `~/ai/models/` | Model files |
+| `~/ai/model` | Id of the installed model |
+| `~/ai/llm.env` | Optional overrides (see above) |
 | `~/ai/server.log` | Server log (`server.log.1` is the previous run) |
-| `~/.local/state/lexcode-llm-manager/energy.json` | Energy totals and the saved GPU choice |
+| `~/.local/state/lexcode-llm-manager/energy.json` | Energy totals and the saved run mode |
 | `~/.local/share/applications/Qwen Chat.desktop` | Launcher entry |
 
 **Edit the scripts in `bin/`, not the installed copies.** Then run

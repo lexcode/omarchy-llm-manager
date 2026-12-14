@@ -11,10 +11,9 @@
   "action.restart": "Restart to apply",
   "action.openChat": "Open chat",
   "action.openLog": "Log",
-  "gpus": "GPUs",
-  "mode.both": "Both",
-  "mode.amd": "RX 9060 XT",
-  "mode.nvidia": "RTX 3060",
+  "gpus": "Run on",
+  "mode.all": "All GPUs",
+  "mode.cpu": "CPU only",
   "mode.hint": "Applies the next time it starts.",
   "uptime": "Up %1",
   "speed": "%1 tok/s",
@@ -34,11 +33,12 @@
   "vram": "%1 / %2 GB",
   "tooltip.off": "Local LLM is off. Click to manage.",
   "tooltip.on": "Local LLM: %1 · %2 W · today %3",
-  "notify.ready": "Qwen4 is ready on port %1",
+  "notify.ready": "%1 is ready on port %2",
   "notify.failed": "llama-server stopped while starting",
   "autostop.in": "Auto-stop in %1",
   "autostop.off": "Auto-stop off",
   "autostop.busy": "Working…",
   "notify.autostopped": "Stopped after %1 min idle. Saved about %2/hour.",
-  "keepawake.on": "Keeping the PC awake"
+  "keepawake.on": "Keeping the PC awake",
+  "energy.note.estimated": "Estimated at %1 W: this machine has no power sensor for what's doing the work. %2 per kWh."
 }
