@@ -362,11 +362,13 @@ def status(extra_watts, light):
     print(json.dumps(out))
 
 
-def remember(info):
+def remember(info, save_mode=True):
     """Save the mode the user chose (not a one-off CPU fallback), and which VulkanN each GPU
-    was. A CPU-only start doesn't look the cards up, so it keeps the map an earlier start saved."""
+    was. A CPU-only start doesn't look the cards up, so it keeps the map an earlier start saved.
+    save_mode=False (a run from the terminal) keeps the saved mode and saves only the map."""
     def save(st):
-        st["mode"] = info.get("requestedKey") or info.get("requested") or info["mode"]
+        if save_mode:
+            st["mode"] = info.get("requestedKey") or info.get("requested") or info["mode"]
         if info.get("vulkanBySlot"):
             save_vulkan(st, info["vulkanBySlot"])
     with_state(save)
@@ -383,9 +385,7 @@ def start(mode):
         return
     if not mode:
         mode = with_state(lambda st: st["mode"])
-    if not os.access(hw.LLAMA_SERVER, os.X_OK):
-        print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
-        sys.exit(1)
+    need_server()
     try:
         argv, info = hw.build_command(mode)
     except hw.ModelMissing as e:
@@ -407,13 +407,20 @@ def start(mode):
                          start_new_session=True, cwd=HOME)
 
 
+def need_server():
+    if not os.access(hw.LLAMA_SERVER, os.X_OK):
+        print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
+        sys.exit(1)
+
+
 def run(mode, extra):
+    need_server()
     try:
         argv, info = hw.build_command(mode, extra)
     except hw.ModelMissing as e:
         print(e, file=sys.stderr)
         sys.exit(1)
-    remember(info)
+    remember(info, save_mode=False)         # a run from the terminal doesn't change the widget's choice
     if "-c" not in extra and "--ctx-size" not in extra:     # a context passed by hand is a one-off
         sync_pi(info["ctx"])
     print(f"{info['modelName']} on {info['mode']}, context {info['ctx']}", file=sys.stderr)
@@ -442,10 +449,13 @@ def pi_ctx(entry):
         ctx = server_ctx()
         if ctx:
             return ctx
-    try:
-        return hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
-    except hw.ModelMissing:
-        return hw.CTX_STEPS[0]               # nothing to run yet; the next start fixes it
+    # What a start would pick, without build_command: that asks llama-server for its Vulkan
+    # devices, which is seconds of waiting on every slider move.
+    gl, ram = hw.gpus(), hw.ram_bytes()
+    mode = hw.normalize_mode(with_state(lambda st: st["mode"]), gl)
+    if hw.igpu_too_small(entry, hw.selected(mode, gl)):
+        mode = "cpu"
+    return hw.default_ctx(entry, gl, ram, mode)
 
 
 def merge_provider(cur, ours):

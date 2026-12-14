@@ -103,9 +103,12 @@ class PiConfig(unittest.TestCase):
         with mock.patch.object(llmctl, "find_server", return_value=running), \
              mock.patch.object(llmctl, "server_ctx", return_value=99999), \
              mock.patch.object(llmctl, "with_state", return_value="cpu"), \
-             mock.patch.object(hw, "build_command", return_value=([], {"ctx": 32768})):
+             mock.patch.object(hw, "gpus", return_value=[]), \
+             mock.patch.object(hw, "ram_bytes", return_value=16 << 30), \
+             mock.patch.object(hw, "default_ctx", return_value=32768), \
+             mock.patch.object(hw, "build_command", side_effect=AssertionError("asks Vulkan")):
             self.assertEqual(llmctl.pi_ctx(q30), 99999)     # the running model: what the server says
-            self.assertEqual(llmctl.pi_ctx(q4b), 32768)     # just switched: what its next start will use
+            self.assertEqual(llmctl.pi_ctx(q4b), 32768)     # just switched: what its next start will use, no Vulkan probe
 
 
 DESKTOP = [{"id": "gpu0", "index": 0, "vendor": "amd", "name": "RX 9060 XT", "integrated": False,

@@ -143,11 +143,18 @@ class VramCache(unittest.TestCase):
         self.assertEqual(ask.call_count, 1)
 
     def test_a_card_vulkan_cannot_size_is_not_asked_every_poll(self):
-        with mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
+        with mock.patch.object(hw.os, "access", return_value=True), \
+                mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
             for _ in range(3):
                 hw.fill_unknown_vram(self.arc())
             hw.fill_unknown_vram(self.arc(), probe=True)   # a start asks again
         self.assertEqual(ask.call_count, 2)
+
+    def test_unknown_is_not_remembered_before_llama_server_is_installed(self):
+        with mock.patch.object(hw.os, "access", return_value=False), \
+                mock.patch.object(hw, "list_vulkan_devices", return_value=[]):
+            hw.fill_unknown_vram(self.arc())
+        self.assertFalse(os.path.exists(hw.VRAM_CACHE))
 
 
 class Modes(unittest.TestCase):

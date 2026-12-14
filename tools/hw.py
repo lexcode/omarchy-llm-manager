@@ -283,7 +283,10 @@ def fill_unknown_vram(gpu_list, probe=False):
         return
     cache = _read_vram_cache()
     if probe or any(g["slot"] not in cache for g in missing):
-        fill_vram(gpu_list, list_vulkan_devices())
+        vdevs = list_vulkan_devices()
+        fill_vram(gpu_list, vdevs)
+        if not os.access(LLAMA_SERVER, os.X_OK):
+            return                  # llama-server isn't installed (yet): don't remember "unknown"
         # Also remembers a card Vulkan can't size (None), so the probe doesn't repeat every poll.
         cache.update({g["slot"]: g["vramTotalMiB"] for g in missing})
         try:
