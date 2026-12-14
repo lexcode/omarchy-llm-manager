@@ -326,14 +326,18 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
 - **Claude Code:** `claude-local` runs Claude Code against the local server,
   with the model name and context size the server reports. Plain `claude` is
   not affected. If the server isn't up yet, it tells you to start it.
-- **Pi agent:** run `tools/llmctl.py pi --write` to add a `llama-cpp` provider
-  to `~/.pi/agent/models.json` (other providers in the file are kept), then
-  choose the `llama-cpp` model. Its id is the name the server serves the
-  model under (`qwen4` for Qwen4, as before; the catalog id for others).
-  The entry is generated from the installed model: images are offered only if it has a vision projector (Qwen4
-  does, Qwen3 doesn't), and `contextWindow` is the context the server is
-  running with, or would start with. Run it again after switching models.
-  Without `--write` it just prints the JSON.
+- **Pi agent:** nothing to do. If Pi is installed (`~/.pi/agent` exists), its
+  `llama-cpp` provider in `~/.pi/agent/models.json` is kept in step with the
+  model: the installer writes it, and so does every start (widget or
+  `run-llm.sh`) and every switch of model or *Run on*. Other providers and
+  settings in the file are kept, and a file that isn't valid JSON is left
+  alone with a warning. Choose the `llama-cpp` model in Pi. Its id is the
+  name the server serves the model under (`qwen4` for Qwen4, as before; the
+  catalog id for others). Images are offered only if the model has a vision
+  projector (Qwen4 does, Qwen3 doesn't), and `contextWindow` is the context
+  the server runs with. To do it by hand: `tools/llmctl.py pi` prints the
+  entry, `pi --write` writes it even before Pi is installed, and `pi --sync`
+  writes it only if Pi is installed.
 
 ## Troubleshooting
 
@@ -377,7 +381,7 @@ again.
 | `install.sh` / `uninstall.sh` | Set everything up on a PC / remove it again |
 | `bin/run-llm.sh` | Launch script (calls `llmctl.py run`); installed to `~/ai/run-llm.sh` |
 | `bin/claude-local` | Claude Code on the local model; installed to `~/.local/bin/claude-local` |
-| `llmctl.py pi` | Generates the Pi provider for the installed model (vision only with a projector, the server's real context) |
+| `llmctl.py pi` | The Pi provider for the installed model (vision only with a projector, the server's real context); synced automatically when Pi is installed |
 | `~/ai/llama.cpp/` | llama.cpp binaries |
 | `~/ai/models/` | Model files |
 | `~/ai/model` | Id of the installed model |

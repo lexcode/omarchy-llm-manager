@@ -10,8 +10,9 @@
   llmctl.py hw                                   what this machine has and which model fits
   llmctl.py models                               the catalog: what fits, what's downloaded, the suggestion
   llmctl.py modes [--model ID]                   where it can run, and whether the model fits there
-  llmctl.py pi [--write]                         Pi agent provider for the installed model (--write merges it
-                                                 into ~/.pi/agent/models.json)
+  llmctl.py pi [--write|--sync]                  Pi agent provider for the installed model. --write merges it
+                                                 into ~/.pi/agent/models.json; --sync does that only if Pi is
+                                                 installed. start, run, mode and model sync it on their own.
   llmctl.py plan [--model ID]                    the model files the installer should download (default:
                                                  the installed model, else the suggestion)
 
@@ -285,6 +286,7 @@ def start(mode):
         sys.exit(1)
     argv, info = hw.build_command(mode)
     remember(info)
+    sync_pi(info["ctx"])
     if os.path.exists(LOG):
         os.replace(LOG, LOG + ".1")
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -301,6 +303,8 @@ def start(mode):
 def run(mode, extra):
     argv, info = hw.build_command(mode, extra)
     remember(info)
+    if "-c" not in extra and "--ctx-size" not in extra:     # a context passed by hand is a one-off
+        sync_pi(info["ctx"])
     print(f"{info['modelName']} on {info['mode']}, context {info['ctx']}", file=sys.stderr)
     if info["note"]:
         print(info["note"], file=sys.stderr)
@@ -316,26 +320,77 @@ def server_ctx():
         return None
 
 
-def pi(write):
-    """Pi provider JSON for the installed model: vision only if it has a projector, and the real context."""
-    entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
-    ctx = server_ctx() or hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
-    cfg = hw.pi_provider(entry, ctx)
-    if not write:
-        print(json.dumps(cfg, indent=2))
-        return
-    path = os.path.join(HOME, ".pi", "agent", "models.json")
+PI_DIR = os.path.join(HOME, ".pi", "agent")
+PI_MODELS = os.path.join(PI_DIR, "models.json")
+
+
+def pi_ctx(entry):
+    """Context to tell Pi: the running server's, if it runs this model; else what a start would use."""
+    pid, args = find_server()
+    if pid and model_from_args(args) == entry["id"]:
+        ctx = server_ctx()
+        if ctx:
+            return ctx
+    return hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
+
+
+def write_pi(cfg):
+    """Merge our llama-cpp provider into Pi's models.json, keeping everything else in it.
+    Returns True if the file changed. Refuses to touch a file it can't parse."""
     try:
-        with open(path) as f:
+        with open(PI_MODELS) as f:
             cur = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         cur = {}
+    if not isinstance(cur, dict):
+        raise ValueError(f"{PI_MODELS} isn't a JSON object")
+    if cur.get("providers", {}).get("llama-cpp") == cfg["providers"]["llama-cpp"]:
+        return False
     cur.setdefault("providers", {})["llama-cpp"] = cfg["providers"]["llama-cpp"]
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w") as f:
+    os.makedirs(PI_DIR, exist_ok=True)
+    mode = os.stat(PI_MODELS).st_mode & 0o777 if os.path.exists(PI_MODELS) else 0o600
+    tmp = PI_MODELS + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
         json.dump(cur, f, indent=2)
-    os.replace(path + ".tmp", path)
-    print(f"wrote llama-cpp ({entry['name']}, context {ctx}) to {path}")
+        f.write("\n")
+    os.replace(tmp, PI_MODELS)
+    return True
+
+
+def sync_pi(ctx=None, quiet=True):
+    """Keep Pi's llama-cpp entry matching the installed model, if Pi is installed.
+    Never fails the command that called it: a problem is reported on stderr and skipped."""
+    if not os.path.isdir(PI_DIR):
+        return
+    try:
+        entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
+        ctx = ctx or pi_ctx(entry)
+        changed = write_pi(hw.pi_provider(entry, ctx))
+        if not quiet:
+            print(f"llama-cpp: {entry['name']} ({hw.alias(entry)}), context {ctx}, "
+                  f"{'updated' if changed else 'already up to date'} in {PI_MODELS}")
+    except (OSError, ValueError) as e:
+        print(f"Pi config not updated: {e}", file=sys.stderr)
+
+
+def pi(action):
+    """`pi` prints the provider; `pi --write` merges it into Pi's config; `pi --sync` does so only if Pi is installed."""
+    if action == "--sync":
+        sync_pi(quiet=False)
+        return 0
+    entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
+    ctx = pi_ctx(entry)
+    cfg = hw.pi_provider(entry, ctx)
+    if action != "--write":
+        print(json.dumps(cfg, indent=2))
+        return 0
+    try:
+        changed = write_pi(cfg)
+    except ValueError as e:
+        print(f"not written: {e}. Fix or move the file and try again.", file=sys.stderr)
+        return 1
+    print(f"{'wrote' if changed else 'already up to date:'} llama-cpp ({entry['name']}, context {ctx}) in {PI_MODELS}")
+    return 0
 
 
 def unknown_model(model_id):
@@ -391,6 +446,7 @@ def set_model(model_id):
         print(f"{entry['name']} isn't downloaded. Get it with: install.sh --model {model_id}", file=sys.stderr)
         return 1
     hw.set_model(model_id)
+    sync_pi()
     return 0
 
 
@@ -440,6 +496,7 @@ def main(argv):
             print("unknown mode; available: " + ", ".join(ids), file=sys.stderr)
             return 2
         with_state(lambda st: st.__setitem__("mode", argv[2]))
+        sync_pi()                           # the context can depend on where it runs
     elif cmd == "model" and len(argv) > 2:
         return set_model(argv[2])
     elif cmd == "hw":
@@ -449,7 +506,7 @@ def main(argv):
     elif cmd == "modes":
         return print_modes(option(argv, "--model"))
     elif cmd == "pi":
-        pi("--write" in argv)
+        return pi(next((a for a in argv[2:] if a in ("--write", "--sync")), None))
     elif cmd == "plan":
         return plan(option(argv, "--model"))
     else:

@@ -126,6 +126,11 @@ fi
 MODE="${MODE:-$DEFAULT_MODE}"
 "${CTL[@]}" mode "$MODE"
 echo "$MODE (change it any time in the widget)"
+if [[ -d "$HOME/.pi/agent" ]]; then
+  say "Pi agent"
+  # Kept in step from now on: starting the server or switching model or mode updates it too.
+  "${CTL[@]}" pi --sync
+fi
 
 say "Scripts"
 install -Dm755 "$REPO/bin/run-llm.sh" "$AI/run-llm.sh"
