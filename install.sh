@@ -148,6 +148,8 @@ else
   ln -s "$REPO" "$PLUGIN"
   echo "linked $PLUGIN -> $REPO"
 fi
+# A newly linked plugin is unknown to a running shell until it rescans its plugins folder.
+omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
 if omarchy plugin list 2>/dev/null | grep -qE '^lexcode\.llm-manager +enabled'; then
   echo "already on the bar"
 else
