@@ -6,11 +6,14 @@
   llmctl.py run [MODE] [-- LLAMA_ARGS...]        run llama-server in the foreground (~/ai/run-llm.sh)
   llmctl.py stop                                 SIGTERM llama-server, SIGKILL after 15 s
   llmctl.py mode MODE                            remember the choice for next start
+  llmctl.py model ID                             switch to another downloaded model (next start)
   llmctl.py hw                                   what this machine has and which model fits
-  llmctl.py models                               the catalog, marking the pick for this machine
+  llmctl.py models                               the catalog: what fits, what's downloaded, the suggestion
+  llmctl.py modes [--model ID]                   where it can run, and whether the model fits there
   llmctl.py pi [--write]                         Pi agent provider for the installed model (--write merges it
                                                  into ~/.pi/agent/models.json)
-  llmctl.py plan [--model ID]                    the model files the installer should download
+  llmctl.py plan [--model ID]                    the model files the installer should download (default:
+                                                 the installed model, else the suggestion)
 
 MODE is cpu, all, or gpu0, gpu1, ... as listed by `llmctl.py hw`. The set depends on the machine.
 
@@ -35,9 +38,9 @@ from datetime import date, datetime, timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hw  # noqa: E402
 
-HOME = os.path.expanduser("~")
-LOG = os.path.join(HOME, "ai", "server.log")
-PORT = 8888
+HOME = hw.HOME
+LOG = os.path.join(hw.AI, "server.log")
+PORT = hw.PORT
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "lexcode-llm-manager")
 STATE = os.path.join(STATE_DIR, "energy.json")
 MAX_GAP = 60.0
@@ -78,6 +81,15 @@ def mode_from_args(args, gpu_list, vulkan):
     if None in found:
         return hw.default_mode(gpu_list)
     return "all" if len(found) > 1 else found[0]
+
+
+def model_from_args(args):
+    """Catalog id of the model a running llama-server loaded, from its -m flag."""
+    path = os.path.basename(args[args.index("-m") + 1]) if "-m" in args[:-1] else ""
+    for m in hw.catalog():
+        if any(os.path.basename(f["path"]) == path for f in m["files"]):
+            return m["id"]
+    return None
 
 
 def started_at(pid):
@@ -214,8 +226,17 @@ def status(extra_watts, light):
     snap = with_state(lambda st: {"mode": st["mode"], "vulkan": dict(st.get("vulkan", {}))})
     out = {"running": bool(pid), "pid": pid, "port": PORT, "modes": hw.modes(gpu_list)}
     if pid:
-        out.update(mode=mode_from_args(args, gpu_list, snap["vulkan"]), startedAt=started_at(pid))
+        out.update(mode=mode_from_args(args, gpu_list, snap["vulkan"]), startedAt=started_at(pid),
+                   runningModel=model_from_args(args))
     if not light:
+        ram = hw.ram_bytes()
+        entry, _ = hw.current_model(gpu_list, ram)
+        out["modelId"] = entry["id"]
+        out["model"] = entry["name"]
+        # Each mode says whether the chosen model fits there, so the card can warn before a start.
+        out["modes"] = hw.modes_for(entry, gpu_list, ram)
+        out["models"] = [{"id": m["id"], "name": m["name"], "fits": hw.fits(m, gpu_list, ram)}
+                         for m in hw.catalog() if m["id"] == entry["id"] or hw.downloaded(m)]
         gpus = hw.read_live(gpu_list)
         mode = out.get("mode")
         inuse = {g["id"] for g in hw.selected(mode, gpu_list)} if pid else set()
@@ -225,7 +246,6 @@ def status(extra_watts, light):
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()
-            out["model"] = model_name()
             if out["health"] == "ready":
                 out["idleSeconds"] = idle_seconds(pid)
             measured = [g["watts"] for g in gpus if g["inUse"] and g["watts"] is not None]
@@ -250,11 +270,9 @@ def status(extra_watts, light):
     print(json.dumps(out))
 
 
-def model_name():
-    try:
-        return hw.pick_model(hw.gpus(), hw.ram_bytes(), hw.chosen_model_id())[0]["name"]
-    except (OSError, ValueError, KeyError):
-        return "Local LLM"
+def remember(info):
+    """Save the mode a start really used, and which VulkanN each GPU was."""
+    with_state(lambda st: st.update(mode=info["mode"], vulkan=info["vulkan"]))
 
 
 def start(mode):
@@ -266,7 +284,7 @@ def start(mode):
         print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
         sys.exit(1)
     argv, info = hw.build_command(mode)
-    with_state(lambda st: st.update(mode=info["mode"], vulkan=info["vulkan"]))
+    remember(info)
     if os.path.exists(LOG):
         os.replace(LOG, LOG + ".1")
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
@@ -274,8 +292,6 @@ def start(mode):
         log.write(f"=== {datetime.now().isoformat(timespec='seconds')} start ({info['mode']}, {info['modelName']}, ctx {info['ctx']}) ===\n".encode())
         if info["note"]:
             log.write(f"note: {info['note']}\n".encode())
-        if not info["fits"]:
-            log.write(b"warning: this model is larger than the memory this machine can spare.\n")
         log.write(("+ " + " ".join(argv) + "\n").encode())
         log.flush()
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -284,8 +300,10 @@ def start(mode):
 
 def run(mode, extra):
     argv, info = hw.build_command(mode, extra)
-    with_state(lambda st: st.update(mode=info["mode"], vulkan=info["vulkan"]))
+    remember(info)
     print(f"{info['modelName']} on {info['mode']}, context {info['ctx']}", file=sys.stderr)
+    if info["note"]:
+        print(info["note"], file=sys.stderr)
     os.execv(argv[0], argv)
 
 
@@ -300,8 +318,7 @@ def server_ctx():
 
 def pi(write):
     """Pi provider JSON for the installed model: vision only if it has a projector, and the real context."""
-    gl = hw.gpus()
-    entry, _ = hw.pick_model(gl, hw.ram_bytes(), hw.chosen_model_id())
+    entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
     ctx = server_ctx() or hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
     cfg = hw.pi_provider(entry, ctx)
     if not write:
@@ -321,18 +338,59 @@ def pi(write):
     print(f"wrote llama-cpp ({entry['name']}, context {ctx}) to {path}")
 
 
+def unknown_model(model_id):
+    print(f"unknown model '{model_id}'; known: " + ", ".join(m["id"] for m in hw.catalog()), file=sys.stderr)
+    return 2
+
+
 def plan(wanted):
-    """Lines for install.sh: `model ID NAME-WITH-DASHES`, `repo REPO`, `file PATH SIZE`, `fits yes|no`."""
-    gl, ram = hw.gpus(), hw.ram_bytes()
-    entry, ok = hw.pick_model(gl, ram, wanted)
-    if wanted and entry["id"] != wanted:
-        print(f"unknown model '{wanted}'; known: " + ", ".join(m["id"] for m in hw.catalog()), file=sys.stderr)
-        return 2
-    print("model", entry["id"], entry["name"].replace(" ", "_"))
+    """Lines for install.sh: `model ID`, `repo REPO`, `fits yes|no`, `file PATH SIZE`, and last
+    `name NAME` (the rest of the line, spaces included)."""
+    gl, ram = hw.gpus(probe=True), hw.ram_bytes()
+    entry = hw.find_model(wanted) if wanted else hw.install_choice(gl, ram)
+    if not entry:
+        return unknown_model(wanted)
+    print("model", entry["id"])
     print("repo", entry["repo"])
-    print("fits", "yes" if ok else "no")
+    print("fits", "yes" if hw.fits(entry, gl, ram) else "no")
     for f in entry["files"]:
         print("file", f["path"], f["size"])
+    print("name", entry["name"])
+    return 0
+
+
+def print_models():
+    r = hw.report()
+    gpus = ", ".join(g["name"] + (" (integrated)" if g["integrated"] else "") for g in r["gpus"]) or "none"
+    print(f"{r['cpu']['name']}, {r['cpu']['cores']} cores, {r['ramGiB']} GiB RAM; GPUs: {gpus}")
+    print(f"Room for about {r['capacityGiB']} GiB of model.\n")
+    for m in r["catalog"]:
+        tags = [t for t, on in (("suggested", m["suggested"]), ("installed", m["current"] and m["downloaded"]),
+                                ("downloaded", m["downloaded"] and not m["current"])) if on]
+        print(f"  {m['id']:18} {m['weightsGiB']:5.1f} GiB  {'fits' if m['fits'] else 'too big':8} "
+              f"{m['name']:24} {', '.join(tags)}")
+
+
+def print_modes(model_id):
+    gl, ram = hw.gpus(probe=True), hw.ram_bytes()
+    entry = hw.find_model(model_id) if model_id else hw.current_model(gl, ram)[0]
+    if not entry:
+        return unknown_model(model_id)
+    for m in hw.modes_for(entry, gl, ram):
+        label = {"all": "All GPUs", "cpu": "CPU only"}.get(m["id"], m["name"] + (" (integrated)" if m.get("integrated") else ""))
+        print(f"  {m['id']:6} {label:28} {m['note'] or 'fits'}")
+    print(f"default {hw.normalize_mode(with_state(lambda st: st['mode']), gl)}")
+    return 0
+
+
+def set_model(model_id):
+    entry = hw.find_model(model_id)
+    if not entry:
+        return unknown_model(model_id)
+    if not hw.downloaded(entry):
+        print(f"{entry['name']} isn't downloaded. Get it with: install.sh --model {model_id}", file=sys.stderr)
+        return 1
+    hw.set_model(model_id)
     return 0
 
 
@@ -346,6 +404,14 @@ def stop():
         if not os.path.exists(f"/proc/{pid}"):
             return
     os.kill(pid, signal.SIGKILL)
+
+
+def mode_ids(gpu_list):
+    return [m["id"] for m in hw.modes(gpu_list)]
+
+
+def option(argv, flag):
+    return argv[argv.index(flag) + 1] if flag in argv[:-1] else None
 
 
 def main(argv):
@@ -362,32 +428,30 @@ def main(argv):
         start(argv[2] if len(argv) > 2 else "")
     elif cmd == "run":
         rest = argv[2:]
-        known = {m["id"] for m in hw.modes(hw.gpus())}
-        mode = rest.pop(0) if rest and rest[0] in known else os.environ.get("LLM_GPUS", "")
+        mode = rest.pop(0) if rest and rest[0] in mode_ids(hw.gpus()) else os.environ.get("LLM_GPUS", "")
         if rest[:1] == ["--"]:
             rest = rest[1:]
         run(mode or with_state(lambda st: st["mode"]), rest)
     elif cmd == "stop":
         stop()
     elif cmd == "mode" and len(argv) > 2:
-        gl = hw.gpus()
-        if argv[2] not in {m["id"] for m in hw.modes(gl)}:
-            print("unknown mode; available: " + ", ".join(m["id"] for m in hw.modes(gl)), file=sys.stderr)
+        ids = mode_ids(hw.gpus())
+        if argv[2] not in ids:
+            print("unknown mode; available: " + ", ".join(ids), file=sys.stderr)
             return 2
         with_state(lambda st: st.__setitem__("mode", argv[2]))
+    elif cmd == "model" and len(argv) > 2:
+        return set_model(argv[2])
     elif cmd == "hw":
         print(json.dumps(hw.report(), indent=2))
     elif cmd == "models":
-        r = hw.report()
-        print(f"{r['cpu']['cores']} cores, {r['ramGiB']} GiB RAM, {len(r['gpus'])} GPU(s); room for {r['capacityGiB']} GiB of model")
-        for m in r["catalog"]:
-            print(f"{'*' if m['id'] == r['model']['id'] else ' '} {m['id']:20} {m['weightsGiB']:5.1f} GiB  "
-                  f"{'fits' if m['fits'] else 'too big':8} {m['name']}")
+        print_models()
+    elif cmd == "modes":
+        return print_modes(option(argv, "--model"))
     elif cmd == "pi":
         pi("--write" in argv)
     elif cmd == "plan":
-        wanted = argv[argv.index("--model") + 1] if "--model" in argv[:-1] else None
-        return plan(wanted)
+        return plan(option(argv, "--model"))
     else:
         print(__doc__, file=sys.stderr)
         return 2

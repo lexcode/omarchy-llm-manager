@@ -2,14 +2,16 @@
 # Installs a local Qwen chat on an Omarchy PC, sized to the machine it runs on:
 #   llama.cpp (Vulkan build)  -> ~/ai/llama.cpp
 #   the best model that fits  -> ~/ai/models   (2.5-33 GB depending on your RAM and GPUs; downloads resume)
-#   run-llm.sh                -> ~/ai/run-llm.sh
+#   run-llm.sh                -> ~/ai/run-llm.sh (and ~/ai/run-qwen4.sh, kept as a link for old keybinds)
 #   claude-local              -> ~/.local/bin/claude-local
 #   LLM Manager bar widget    -> ~/.config/omarchy/plugins/lexcode.llm-manager (link to this repo)
 #   "Qwen Chat" launcher      -> app launcher (Super+Space)
-# Safe to run again: finished downloads are skipped.
-#   ./install.sh                  pick the model automatically
+# Safe to run again: finished downloads are skipped, and the installed model stays unless you pick another.
+#   ./install.sh                  show what fits this machine, ask for the model and where to run it
+#   ./install.sh --yes            take the defaults without asking (also when there's no terminal)
 #   ./install.sh --list           show what fits this machine, and exit
 #   ./install.sh --model qwen3-8b install a specific model from config/models.json
+#   ./install.sh --mode cpu       run on: cpu, all, gpu0, gpu1, ... (see the list it prints)
 set -euo pipefail
 
 LLAMA_BUILD=b13072
@@ -21,12 +23,15 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 CTL=(python3 "$REPO/tools/llmctl.py")
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
-WANTED=""
+WANTED="" MODE="" ASK=1
+[[ -t 0 ]] || ASK=0
 while (($#)); do
   case "$1" in
     --list)  "${CTL[@]}" models; exit 0 ;;
     --model) WANTED="${2:?--model needs an id (see --list)}"; shift 2 ;;
-    *)       echo "usage: $0 [--list] [--model ID]" >&2; exit 2 ;;
+    --mode)  MODE="${2:?--mode needs cpu, all, gpu0, ...}"; shift 2 ;;
+    --yes)   ASK=0; shift ;;
+    *)       echo "usage: $0 [--list] [--yes] [--model ID] [--mode MODE]" >&2; exit 2 ;;
   esac
 done
 
@@ -59,18 +64,34 @@ else
   rm -rf "$tmp"
 fi
 
+# Reads `llmctl.py plan` into MODEL_ID, MODEL_NAME, MODEL_REPO, FITS, FILES and total.
+plan() {
+  MODEL_ID="" MODEL_NAME="" MODEL_REPO="" FITS="" FILES=() total=0
+  local kind a b
+  while read -r kind a b; do
+    case "$kind" in
+      model) MODEL_ID="$a" ;;
+      name)  MODEL_NAME="$a${b:+ $b}" ;;
+      repo)  MODEL_REPO="$a" ;;
+      fits)  FITS="$a" ;;
+      file)  FILES+=("$a $b"); total=$((total + b)) ;;
+    esac
+  done < <("${CTL[@]}" plan "$@")
+  [[ -n "$MODEL_ID" ]]
+}
+
 say "Model"
-MODEL_ID="" MODEL_NAME="" MODEL_REPO="" FITS="" FILES=() total=0
-while read -r kind a b; do
-  case "$kind" in
-    model) MODEL_ID="$a"; MODEL_NAME="${b//_/ }" ;;
-    repo)  MODEL_REPO="$a" ;;
-    fits)  FITS="$a" ;;
-    file)  FILES+=("$a $b"); total=$((total + b)) ;;
-  esac
-done < <("${CTL[@]}" plan ${WANTED:+--model "$WANTED"})
-[[ -n "$MODEL_ID" ]] || { echo "Could not choose a model." >&2; exit 1; }
-echo "$MODEL_NAME ($((total / 1000000000)) GB)${WANTED:+, as requested}"
+plan ${WANTED:+--model "$WANTED"} || exit 1
+if [[ -z "$WANTED" ]] && ((ASK)); then
+  # The default is the model already installed, else the suggestion for this machine (both marked above).
+  "${CTL[@]}" models | tail -n +4
+  default="$MODEL_ID"
+  while :; do
+    read -rp "Model to install [$default]: " answer
+    plan --model "${answer:-$default}" && break
+  done
+fi
+echo "$MODEL_NAME ($((total / 1000000000)) GB)"
 if [[ "$FITS" == no ]]; then
   echo "Warning: this is bigger than the memory this machine can spare. It may not load, or will swap badly." >&2
   echo "Pick a smaller one with: $0 --model ID   (see --list)" >&2
@@ -89,11 +110,32 @@ for entry in "${FILES[@]}"; do
 done
 echo "$MODEL_ID" > "$AI/model"
 
+say "Run on"
+modes="$("${CTL[@]}" modes --model "$MODEL_ID")"
+grep -v '^default ' <<<"$modes"
+DEFAULT_MODE="$(sed -n 's/^default //p' <<<"$modes")"
+ids=($(grep -v '^default ' <<<"$modes" | awk '{print $1}'))
+if [[ -z "$MODE" ]] && ((ASK)) && ((${#ids[@]} > 1)); then
+  while :; do
+    read -rp "Run on [$DEFAULT_MODE]: " MODE
+    MODE="${MODE:-$DEFAULT_MODE}"
+    [[ " ${ids[*]} " == *" $MODE "* ]] && break
+    echo "Choose one of: ${ids[*]}"
+  done
+fi
+MODE="${MODE:-$DEFAULT_MODE}"
+"${CTL[@]}" mode "$MODE"
+echo "$MODE (change it any time in the widget)"
+
 say "Scripts"
 install -Dm755 "$REPO/bin/run-llm.sh" "$AI/run-llm.sh"
 install -Dm755 "$REPO/bin/claude-local" "$HOME/.local/bin/claude-local"
 echo "~/ai/run-llm.sh, ~/.local/bin/claude-local"
-[[ -e "$AI/run-qwen4.sh" ]] && echo "Note: ~/ai/run-qwen4.sh from an older install is still there; run-llm.sh replaces it."
+if [[ -e "$AI/run-qwen4.sh" && ! -L "$AI/run-qwen4.sh" ]]; then
+  # An older install's launcher: keep the name working for keybinds and scripts (LLM_GPUS still works).
+  ln -sf run-llm.sh "$AI/run-qwen4.sh"
+  echo "~/ai/run-qwen4.sh now points to run-llm.sh"
+fi
 
 say "LLM Manager bar widget"
 PLUGIN="$HOME/.config/omarchy/plugins/lexcode.llm-manager"

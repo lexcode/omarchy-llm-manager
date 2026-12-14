@@ -25,9 +25,7 @@ LAPTOP_DEVICES = "Available devices:\n  Vulkan0: AMD Radeon Vega 8 Graphics (RAD
 
 def build(gpus, ram_gib, mode, env=None, model=None):
     text = LIST_DEVICES if len(gpus) == 2 else LAPTOP_DEVICES if gpus and gpus[0]["integrated"] else ""
-    vmap = hw.map_vulkan(gpus, hw.parse_vulkan_devices(text))
-    for g in gpus:                      # the same fallback vulkan_map() applies
-        vmap.setdefault(g["id"], f"Vulkan{g['index']}")
+    vmap = hw.vulkan_map_or_card_order(gpus, hw.parse_vulkan_devices(text))
     with mock.patch.object(hw, "gpus", return_value=gpus), \
          mock.patch.object(hw, "ram_bytes", return_value=int(ram_gib * hw.GIB)), \
          mock.patch.object(hw, "cpu_info", return_value={"name": "x", "threads": 8, "cores": 4}), \
@@ -55,6 +53,12 @@ class Parsing(unittest.TestCase):
         gl = [gpu(0, "amd", "Vega", 512, True), gpu(1, "amd", "RX 7800 XT", 16368)]
         dev = "Vulkan0: AMD Radeon RX 7800 XT (16368 MiB, 1 MiB free)\nVulkan1: AMD Radeon Graphics (RADV) (8000 MiB, 1 MiB free)\n"
         self.assertEqual(hw.map_vulkan(gl, hw.parse_vulkan_devices(dev)), {"gpu1": "Vulkan0", "gpu0": "Vulkan1"})
+
+    def test_unknown_vram_comes_from_vulkan(self):
+        # An NVIDIA card without nvidia-smi, or an Intel Arc: sysfs has no size, Vulkan does.
+        gl = [gpu(0, "nvidia", "RTX 3060", None), gpu(1, "intel", "UHD 770", None, True)]
+        hw.fill_vram(gl, hw.parse_vulkan_devices(LIST_DEVICES))
+        self.assertEqual((gl[0]["vramTotalMiB"], gl[1]["vramTotalMiB"]), (12288, None))
 
     def test_short_name(self):
         self.assertEqual(hw.short_name("Navi 44 [Radeon RX 9060 XT]"), "RX 9060 XT")
@@ -85,18 +89,57 @@ class PiProvider(unittest.TestCase):
         qwen4 = hw.pi_provider(self.model("qwen4-35b-a3b"), 65536)["providers"]["llama-cpp"]["models"][0]
         qwen3 = hw.pi_provider(self.model("qwen3-4b"), 32768)["providers"]["llama-cpp"]["models"][0]
         self.assertEqual(qwen4["input"], ["text", "image"])
+        self.assertEqual((qwen4["id"], qwen3["id"]), ("qwen4", "qwen3-4b"))   # ids Pi configs already use
         self.assertEqual(qwen3["input"], ["text"])
         self.assertEqual((qwen4["contextWindow"], qwen3["contextWindow"]), (65536, 32768))
 
 
+class Fit(unittest.TestCase):
+    def model(self, mid):
+        return hw.find_model(mid)
+
+    def test_fit_depends_on_where_it_runs(self):
+        modes = {m["id"]: m for m in hw.modes_for(self.model("qwen4-35b-a3b"), DESKTOP, 32 * hw.GIB)}
+        self.assertTrue(modes["all"]["fits"])
+        self.assertTrue(modes["gpu0"]["fits"])          # 29 GiB of RAM + 16 GiB of VRAM
+        self.assertFalse(modes["cpu"]["fits"])          # 30.7 GiB of weights in 29 GiB of RAM
+        self.assertIn("may fail to load", modes["cpu"]["note"])
+
+    def test_igpu_mode_says_it_will_use_the_cpu(self):
+        m = {m["id"]: m for m in hw.modes_for(self.model("qwen3-30b-a3b-q3"), LAPTOP, int(21.4 * hw.GIB))}
+        self.assertTrue(m["gpu0"]["cpuFallback"] and m["gpu0"]["fits"])
+        self.assertFalse(m["cpu"]["cpuFallback"])
+
+    def choice(self, installed, on_disk):
+        with mock.patch.object(hw, "chosen_model_id", return_value=installed), \
+             mock.patch.object(hw, "downloaded", side_effect=lambda e: e["id"] in on_disk):
+            return hw.install_choice(LAPTOP, int(21.4 * hw.GIB))["id"]
+
+    def test_installer_keeps_the_installed_model(self):
+        self.assertEqual(self.choice("qwen3-4b", {"qwen3-4b"}), "qwen3-4b")
+
+    def test_installer_suggests_when_nothing_usable_is_installed(self):
+        self.assertEqual(self.choice(None, set()), "qwen3-30b-a3b-q3")
+        self.assertEqual(self.choice("qwen3-4b", set()), "qwen3-30b-a3b-q3")       # chosen, never downloaded
+        self.assertEqual(self.choice("gone-model", {"qwen3-4b"}), "qwen3-30b-a3b-q3")
+
+
 class Plans(unittest.TestCase):
     def test_desktop_keeps_the_tested_setup(self):
+        # The command the old run-qwen4.sh ran in "both" mode.
         argv, info = build(DESKTOP, 32, "all")
         self.assertEqual(info["model"], "qwen4-35b-a3b")
         self.assertEqual(arg(argv, "--device"), "Vulkan0,Vulkan1")
-        self.assertEqual(arg(argv, "--n-cpu-moe"), "0")
+        self.assertEqual(arg(argv, "--tensor-split"), "52,48")
+        self.assertNotIn("--n-cpu-moe", argv)
+        self.assertNotIn("-t", argv)
         self.assertEqual(arg(argv, "-c"), "65536")
+        self.assertEqual(arg(argv, "--alias"), "qwen4")
         self.assertIn("per_layer_token_embd=CPU", argv)
+
+    def test_other_gpu_pairs_split_by_vram(self):
+        pair = [gpu(0, "nvidia", "RTX 4070", 12282), gpu(1, "nvidia", "RTX 3060", 12288)]
+        self.assertEqual(arg(build(pair, 32, "all")[0], "--tensor-split"), "12282,12288")
 
     def test_desktop_single_card_matches_measured_values(self):
         self.assertEqual(arg(build(DESKTOP, 32, "gpu0")[0], "--n-cpu-moe"), "23")
@@ -112,7 +155,7 @@ class Plans(unittest.TestCase):
         self.assertEqual(info["model"], "qwen3-30b-a3b-q3")
         self.assertTrue(info["fits"])
         self.assertEqual(arg(argv, "--device"), "none")
-        self.assertEqual(arg(argv, "-t"), "4")
+        self.assertNotIn("-t", argv)                     # llama.cpp picks the core count itself
         self.assertIn(int(arg(argv, "-c")), (16384, 32768))
 
     def test_igpu_falls_back_to_cpu_when_the_model_exceeds_shared_memory(self):
@@ -136,6 +179,9 @@ class Plans(unittest.TestCase):
         self.assertEqual(build([gpu(0, "nvidia", "RTX 4090", 24564)], 16, "gpu0")[1]["model"], "qwen4-35b-a3b")
         # 12 GB RAM + an 8 GB card has room for the 3-bit 30B model but not the 4-bit one.
         self.assertEqual(build([gpu(0, "nvidia", "RTX 3070", 8192)], 12, "gpu0")[1]["model"], "qwen3-30b-a3b-q3")
+
+    def test_threads_override(self):
+        self.assertEqual(arg(build(LAPTOP, 21.4, "cpu", {"LLM_THREADS": "6"})[0], "-t"), "6")
 
     def test_context_override(self):
         self.assertEqual(arg(build(LAPTOP, 21.4, "cpu", {"LLM_CTX": "8192"})[0], "-c"), "8192")

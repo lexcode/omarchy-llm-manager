@@ -1,8 +1,8 @@
 # LLM Manager
 
 An Omarchy bar widget (`lexcode.llm-manager`) that turns the local `llama-server`
-(started by `~/ai/run-llm.sh`) on and off, picks which GPU(s) or the CPU it runs
-on, and tracks how much electricity it uses and what that costs.
+(started by `~/ai/run-llm.sh`) on and off, picks the model and which GPU(s) or
+the CPU it runs on, and tracks how much electricity it uses and what that costs.
 
 ![The LLM Manager popup open below its bar icon: the model is ready at 53.5 tok/s on both GPUs, drawing 70 W](preview.png)
 
@@ -39,8 +39,9 @@ first line. The widget picks up a server you started yourself.
 | Memory | | 8 GB of RAM runs the 4B model, about 20 GB the 30B-A3B |
 | Disk | | 3 to 35 GB free in `~/ai`, depending on the model |
 
-The installer picks the biggest model in `config/models.json` that fits your
-RAM plus the VRAM of any discrete GPU. A GPU is **not** required.
+The installer suggests the biggest model in `config/models.json` that fits your
+RAM plus the VRAM of any discrete GPU, and lets you pick another. A GPU is
+**not** required.
 
 **GPU drivers.** The Omarchy installer already sets up drivers for any card it
 finds. If you add a card later:
@@ -54,23 +55,32 @@ To check, run `vulkaninfo --summary`. Every card should be listed.
 
 ### What `install.sh` does
 
-1. Prints what it found (cores, RAM, GPUs) and which models fit
-   (`./install.sh --list` does only this).
+1. Prints what it found (CPU, RAM, GPUs) and the model list: size, whether
+   it fits, and which one is **suggested**, **installed** or already
+   **downloaded** (`./install.sh --list` does only this).
 2. Installs packages: `vulkan-icd-loader`, `vulkan-tools`, `python`,
    `libnotify`, plus `vulkan-radeon` or `vulkan-intel` if you have that GPU.
    This goes through `omarchy pkg add`, so it may ask for your password.
 3. Downloads llama.cpp release **b13072** (the Vulkan build) into
    `~/ai/llama.cpp`.
-4. Downloads the chosen model into `~/ai/models` (2.5 to 33 GB). If a
-   download is interrupted, run the script again and it picks up where it
-   stopped. `./install.sh --model qwen3-8b` forces a specific one. The choice
-   is saved in `~/ai/model`.
-5. Copies `bin/run-llm.sh` to `~/ai/run-llm.sh` and `bin/claude-local` to
-   `~/.local/bin/claude-local`.
-6. Puts the widget on the bar if it isn't there yet. When run from a clone
+4. Asks which model to install. Press Enter for the default: the model you
+   already have, or on a first install the suggestion. It downloads it into
+   `~/ai/models` (2.5 to 33 GB). If a download is interrupted, run the script
+   again and it picks up where it stopped. The choice is saved in `~/ai/model`.
+5. Asks where to run it (*Run on*): every mode this machine has, each marked
+   with whether the model fits there. The default is the saved choice, else
+   the machine's default.
+6. Copies `bin/run-llm.sh` to `~/ai/run-llm.sh` and `bin/claude-local` to
+   `~/.local/bin/claude-local`. An old `~/ai/run-qwen4.sh` becomes a link to
+   `run-llm.sh`, so keybinds that call it keep working.
+7. Puts the widget on the bar if it isn't there yet. When run from a clone
    somewhere else, it links that clone into the plugins folder first (see
    Development).
-7. Adds the **Qwen Chat** launcher (`omarchy webapp install`).
+8. Adds the **Qwen Chat** launcher (`omarchy webapp install`).
+
+Without questions: `./install.sh --yes` takes the defaults (so does running it
+without a terminal), and `--model ID` / `--mode MODE` answer them up front, e.g.
+`./install.sh --model qwen3-8b --mode cpu`.
 
 If the brain icon doesn't show up on the bar, run `omarchy restart shell`.
 
@@ -120,11 +130,17 @@ shows the current power draw (or today's cost, or nothing; see settings).
 - **Start / Stop**, **Open chat** (the llama.cpp web UI at
   `http://127.0.0.1:8888`, shown when ready) and **Log** (opens a terminal
   following `~/ai/server.log`).
+- **Model:** the models you have downloaded; click one to switch. It applies
+  at the next start (or **Restart to apply** while it runs). To add one, run
+  `./install.sh --list` and then `./install.sh --model ID`.
 - **Run on:** the choices depend on the machine: *All GPUs* (only with two or
   more discrete GPUs), one entry per GPU, and *CPU only*. Each card shows its
   power in watts, its memory use, and a filled dot when the server is using it. A
   new choice applies the next time the server starts. If it's running, a
-  **Restart to apply** button appears.
+  **Restart to apply** button appears. If the model is too big for the
+  choice (say *CPU only* with a model that needs the GPUs' memory too), a
+  warning says so before you start. If an integrated GPU's shared memory is
+  too small for it, the note says it will run on the CPU instead.
 - **Electricity:** the power draw right now and its cost per hour, then energy
   and cost for this session (or the last one), today, this month and all
   time, plus a bar chart of the last 7 days (hover a bar for its numbers).
@@ -142,7 +158,7 @@ time it starts, so nothing needs editing when you change PCs or add a card.
 
 | Mode | Meaning | Offered when |
 |------|---------|--------------|
-| `all` | Every discrete GPU, split by VRAM | Two or more discrete GPUs |
+| `all` | Every discrete GPU, split by VRAM (or a split tuned for that pair) | Two or more discrete GPUs |
 | `gpu0`, `gpu1`, ... | One GPU, in card order | One entry per GPU found |
 | `cpu` | No GPU offload (`--device none`) | Always |
 
@@ -157,10 +173,17 @@ Old saved choices keep working: `both` becomes `all`, and `amd` / `nvidia`
 become that vendor's first GPU (or the default if you no longer have one).
 `LLM_GPUS=cpu ~/ai/run-llm.sh` also still works.
 
-**Choosing a model.** `config/models.json` lists models best first. The first
-one where `weights x 1.1 + 1 GiB` fits in `(RAM - 3 GiB) + discrete VRAM`
-wins. MoE models can spill experts into RAM, which is why a 24 GB card on a
-16 GB PC still counts. Add your own entry there to try another model.
+**Choosing a model.** `config/models.json` lists models best first. The
+suggestion is the first one where `weights x 1.1 + 1 GiB` fits in
+`(RAM - 3 GiB) + discrete VRAM`. MoE models can spill experts into RAM, which
+is why a 24 GB card on a 16 GB PC still counts. The installer and the widget
+also check each run mode on its own: *CPU only* counts RAM alone, one GPU
+counts RAM plus that card. Add your own entry to the catalog to try another
+model.
+
+If sysfs doesn't give a card's memory size (an NVIDIA card without
+`nvidia-smi`, an Intel Arc), the installer and the server start ask
+`llama-server --list-devices` for it.
 
 | Machine | Picked |
 |---------|--------|
@@ -185,9 +208,9 @@ both).
 |-----|--------|
 | `LLM_MODEL` | Model id from the catalog, instead of the saved one |
 | `LLM_CTX` | Context size in tokens |
-| `LLM_THREADS` | CPU threads for generation (default: physical cores) |
+| `LLM_THREADS` | CPU threads for generation (default: llama.cpp's own, the physical cores) |
 | `LLM_CPU_MOE` | `--n-cpu-moe` for models that have a curve |
-| `LLM_TENSOR_SPLIT` | e.g. `52,48`. The default split is proportional to VRAM, which can overfill a card that also drives the display |
+| `LLM_TENSOR_SPLIT` | e.g. `52,48`. Without it: the model's tuned split for these exact cards (Qwen4 on an RX 9060 XT + RTX 3060 uses `52,48`), else one proportional to VRAM |
 
 ## Electricity metering
 
@@ -263,8 +286,10 @@ tools/llmctl.py status [--extra-watts W] [--light]   # JSON status
 tools/llmctl.py start [MODE]                         # cpu, all, gpu0, gpu1, ...
 tools/llmctl.py stop                                 # SIGTERM, SIGKILL after 15 s
 tools/llmctl.py mode MODE                            # choice for next start
-tools/llmctl.py hw                                   # what this machine has
-tools/llmctl.py models                               # the catalog and the pick
+tools/llmctl.py model ID                             # switch to another downloaded model
+tools/llmctl.py hw                                   # what this machine has (JSON)
+tools/llmctl.py models                               # the catalog: fits, downloaded, suggested
+tools/llmctl.py modes [--model ID]                   # where it can run, and whether it fits there
 ```
 
 `start` moves the previous log to `~/ai/server.log.1` and starts the server
@@ -298,13 +323,14 @@ It's ready when the log shows `listening on http://127.0.0.1:8888`.
 
 The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
 
-- **Claude Code:** `claude-local` runs Claude Code against the local server.
-  Plain `claude` is not affected. If the server isn't up yet, it tells you to
-  start it.
+- **Claude Code:** `claude-local` runs Claude Code against the local server,
+  with the model name and context size the server reports. Plain `claude` is
+  not affected. If the server isn't up yet, it tells you to start it.
 - **Pi agent:** run `tools/llmctl.py pi --write` to add a `llama-cpp` provider
   to `~/.pi/agent/models.json` (other providers in the file are kept), then
-  choose the `llama-cpp` / `local` model. The entry is generated from the
-  installed model: images are offered only if it has a vision projector (Qwen4
+  choose the `llama-cpp` model. Its id is the name the server serves the
+  model under (`qwen4` for Qwen4, as before; the catalog id for others).
+  The entry is generated from the installed model: images are offered only if it has a vision projector (Qwen4
   does, Qwen3 doesn't), and `contextWindow` is the context the server is
   running with, or would start with. Run it again after switching models.
   Without `--write` it just prints the JSON.

@@ -5,13 +5,14 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Bar pill for the local llama-server started by ~/ai/run-qwen4.sh.
+// Bar pill for the local llama-server (the same one ~/ai/run-llm.sh starts).
 //
-// Left click opens a card to start/stop it, pick the GPUs, and read the
-// electricity it has used. Right click starts or stops it straight away.
+// Left click opens a card to start/stop it, pick the model and where it runs
+// (the choices come from this machine's hardware), and read the electricity it
+// has used. Right click starts or stops it straight away.
 //
-// All the real work is in tools/llmctl.py: it finds the server, reads both
-// GPUs' power, and meters energy into a state file, so totals survive a shell
+// All the real work is in tools/llmctl.py: it finds the server, reads each
+// GPU's power, and meters energy into a state file, so totals survive a shell
 // reload. This file only polls it: every 3 s while the server runs or the card
 // is open, otherwise a light check every 15 s that only looks for the process
 // (so a server started from a terminal still shows up).
@@ -38,11 +39,17 @@ BarWidget {
   property bool popupOpen: false
   property string pending: ""        // "start" | "stop" while an action runs
   property string chosenMode: ""     // user's pick in the card; "" = follow saved
+  property string chosenModel: ""    // model picked in the card until status confirms it
   property bool notifyWhenReady: false
   property double nowMs: Date.now()
 
   readonly property bool running: info.running === true
   readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "")
+  readonly property string modelId: chosenModel !== "" ? chosenModel : (info.modelId || "")
+  readonly property var modeInfo: (info.modes || []).filter(function(m) { return m.id === root.mode })[0] || null
+  // Running, but on another mode or model than the one picked: offer a restart.
+  readonly property bool needsRestart: running && ((!!info.mode && mode !== info.mode)
+    || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel))
   readonly property string phase: {
     if (pending === "stop") return "stopping"
     if (!running) return pending === "start" ? "starting" : "off"
@@ -115,6 +122,12 @@ BarWidget {
     chosenMode = m
     if (!running) act(["mode", m])
   }
+  // Takes effect at the next start; while running, the card offers a restart.
+  function pickModel(id) {
+    if (id === modelId) return
+    chosenModel = id
+    act(["model", id])
+  }
 
   onPopupOpenChanged: if (popupOpen) { nowMs = Date.now(); poll() }
   Component.onCompleted: poll()
@@ -131,6 +144,7 @@ BarWidget {
         if (root.pending === "start" && parsed.running) root.pending = ""
         if (root.pending === "stop" && !parsed.running) root.pending = ""
         if (root.chosenMode !== "" && root.chosenMode === parsed.preferredMode && !parsed.running) root.chosenMode = ""
+        if (root.chosenModel !== "" && root.chosenModel === parsed.modelId) root.chosenModel = ""
         if (root.autoStopMinutes > 0 && parsed.running && parsed.health === "ready" && root.pending === ""
             && parsed.idleSeconds !== undefined && parsed.idleSeconds >= root.autoStopMinutes * 60) {
           var w = parsed.watts || 0
@@ -368,7 +382,50 @@ BarWidget {
         }
       }
 
-      // GPUs
+      // model: the downloaded ones (install.sh --model ID adds more)
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: (root.info.models || []).length > 0
+        Section { text: strings.t("model").toUpperCase() }
+        Repeater {
+          model: root.info.models || []
+          Item {
+            width: column.width
+            height: modelRow.implicitHeight
+            Row {
+              id: modelRow
+              spacing: Style.space(8)
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(7); height: width; radius: width / 2
+                color: modelData.id === root.modelId ? Commons.Color.accent : "transparent"
+                border.color: modelData.id === root.modelId ? Commons.Color.accent : Commons.Color.muted
+                border.width: 1
+              }
+              Label { text: modelData.name }
+              Dim {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !modelData.fits
+                text: strings.t("model.tooBig")
+              }
+            }
+            MouseArea {
+              anchors.fill: parent
+              enabled: root.pending === "" && (root.info.models || []).length > 1
+              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: root.pickModel(modelData.id)
+            }
+          }
+        }
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          text: strings.t("model.more")
+        }
+      }
+
+      // where it runs
       Column {
         width: parent.width
         spacing: Style.space(6)
@@ -384,8 +441,17 @@ BarWidget {
           })
           onChanged: function(v) { root.pickMode(v) }
         }
+        // The picked model on the picked hardware: too big, or an iGPU that will hand it to the CPU.
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          visible: !!root.modeInfo && (!root.modeInfo.fits || !!root.modeInfo.cpuFallback)
+          color: root.modeInfo && !root.modeInfo.fits ? Commons.Color.urgent : Commons.Color.popups.text
+          opacity: 1
+          text: !root.modeInfo ? "" : strings.t(root.modeInfo.cpuFallback ? "mode.cpuFallback" : "mode.tooBig")
+        }
         Row {
-          visible: root.running && root.info.mode && root.mode !== root.info.mode
+          visible: root.needsRestart
           spacing: Style.space(8)
           Button {
             bordered: true
