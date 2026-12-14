@@ -28,6 +28,8 @@ LLAMA_SERVER = os.path.join(AI, "llama.cpp", "llama-server")
 MODEL_DIR = os.path.join(AI, "models")
 MODEL_FILE = os.path.join(AI, "model")
 ENV_FILE = os.path.join(AI, "llm.env")
+VRAM_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")),
+                          "lexcode-llm-manager", "vram.json")
 CATALOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config", "models.json")
 PORT = 8888
 
@@ -220,9 +222,10 @@ def is_integrated(vendor, raw_name, slot, vram_mib, apu=None):
 def gpus(probe=False):
     """Every GPU the kernel exposes, in card order, from sysfs (fast, no llama.cpp needed).
 
-    With probe=True, a discrete card whose memory size sysfs doesn't give (NVIDIA without
-    nvidia-smi, Intel Arc) gets it from `llama-server --list-devices`. That takes a second
-    or two, so the widget's frequent status calls don't ask for it."""
+    A discrete card whose memory size sysfs doesn't give (NVIDIA without nvidia-smi, Intel Arc)
+    gets it from `llama-server --list-devices`. That takes a second or two, so the answer is
+    cached per PCI slot and asked again only for a card not seen before, or with probe=True.
+    Every caller (status, starts, Pi's config) so sees the same sizes."""
     base = "/sys/class/drm"
     try:
         cards = sorted((c for c in os.listdir(base) if re.fullmatch(r"card\d+", c)), key=lambda c: int(c[4:]))
@@ -254,11 +257,41 @@ def gpus(probe=False):
         integrated = is_integrated(vendor, raw, slot, vram_mib, apu)
         gtt = read_int(f"{dev}/mem_info_gtt_total")
         out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),
-                    "integrated": integrated, "vramTotalMiB": vram_mib, "card": card,
+                    "integrated": integrated, "vramTotalMiB": vram_mib, "card": card, "slot": slot,
                     "gttMiB": gtt // MIB if gtt else None})
-    if probe and any(g["vramTotalMiB"] is None and not g["integrated"] for g in out):
-        fill_vram(out, list_vulkan_devices())
+    fill_unknown_vram(out, probe)
     return out
+
+
+def _read_vram_cache():
+    try:
+        with open(VRAM_CACHE) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def fill_unknown_vram(gpu_list, probe=False):
+    """Memory sizes sysfs lacks: from the cache, or (new card, or probe) from Vulkan."""
+    missing = [g for g in gpu_list if g["vramTotalMiB"] is None and not g["integrated"]]
+    if not missing:
+        return
+    cache = _read_vram_cache()
+    if probe or any(g["slot"] not in cache for g in missing):
+        fill_vram(gpu_list, list_vulkan_devices())
+        # Also remembers a card Vulkan can't size (None), so the probe doesn't repeat every poll.
+        cache.update({g["slot"]: g["vramTotalMiB"] for g in missing})
+        try:
+            os.makedirs(os.path.dirname(VRAM_CACHE), exist_ok=True)
+            with open(VRAM_CACHE + ".tmp", "w") as f:
+                json.dump(cache, f)
+            os.replace(VRAM_CACHE + ".tmp", VRAM_CACHE)
+        except OSError:
+            pass
+    else:
+        for g in missing:
+            g["vramTotalMiB"] = cache[g["slot"]]
 
 
 def fill_vram(gpu_list, vdevs):
@@ -418,14 +451,28 @@ def fits(entry, gpu_list, ram, mode=None):
     return weights(entry) * 1.1 + GIB <= capacity(gpu_list, ram, mode)
 
 
-def igpu_too_small(entry, sel):
-    """An iGPU holds the model in shared memory (GTT), which is much smaller than RAM. Past that
-    limit the GPU queue dies ("Not enough memory for command submission"). Returns GTT bytes
-    when `entry` won't fit in the iGPU(s) of `sel`, else 0."""
+def igpu_gtt(sel):
+    """Shared memory (GTT) bytes when every GPU of `sel` is integrated, else 0."""
     if not sel or not all(g["integrated"] for g in sel):
         return 0
-    gtt = sum(g.get("gttMiB") or 0 for g in sel) * MIB
-    return gtt if gtt and weights(entry) * 1.15 > gtt else 0
+    return sum(g.get("gttMiB") or 0 for g in sel) * MIB
+
+
+def igpu_room(entry, sel):
+    """What an iGPU's GTT leaves for the context once `entry`'s weights are in, or None when
+    `sel` isn't an iGPU run (or its GTT is unknown)."""
+    gtt = igpu_gtt(sel)
+    return gtt - weights(entry) * 1.15 if gtt else None
+
+
+def igpu_too_small(entry, sel):
+    """An iGPU holds the model and its context in shared memory (GTT), which is much smaller
+    than RAM. Past that limit the GPU queue dies ("Not enough memory for command submission").
+    Returns GTT bytes when `entry` with the smallest context won't fit in the iGPU(s) of `sel`,
+    else 0."""
+    room = igpu_room(entry, sel)
+    smallest = CTX_STEPS[0] * entry["kv_kib_per_token"] * 1024
+    return igpu_gtt(sel) if room is not None and room < smallest else 0
 
 
 def mode_fit(entry, mode, gpu_list, ram):
@@ -468,11 +515,19 @@ def downloaded(entry):
 
 def install_choice(gpu_list, ram):
     """What install.sh offers by default: the model already installed (so re-running the
-    installer never swaps it behind your back), else the suggestion for this machine."""
+    installer never swaps it behind your back), else a model already downloaded, else the
+    suggestion for this machine."""
     current = find_model(chosen_model_id() or "")
     if current and downloaded(current):
         return current
-    return suggested_model(gpu_list, ram)
+    # An install from before ~/ai/model existed: keep what is on disk, as a start would.
+    return downloaded_choice(gpu_list, ram) or suggested_model(gpu_list, ram)
+
+
+def downloaded_choice(gpu_list, ram):
+    """The best downloaded model that fits, else the smallest downloaded one, else None."""
+    have = [m for m in catalog() if downloaded(m)]
+    return next((m for m in have if fits(m, gpu_list, ram)), min(have, key=weights, default=None))
 
 
 def chosen_model_id():
@@ -490,10 +545,7 @@ def current_model(gpu_list, ram):
     """(entry, fits) for the model the server will run: LLM_MODEL or ~/ai/model when it names a
     catalog entry; otherwise a downloaded model (the best that fits, else the smallest), else
     the suggestion."""
-    entry = find_model(chosen_model_id() or "")
-    if not entry:
-        have = [m for m in catalog() if downloaded(m)]
-        entry = next((m for m in have if fits(m, gpu_list, ram)), min(have, key=weights, default=None))
+    entry = find_model(chosen_model_id() or "") or downloaded_choice(gpu_list, ram)
     return pick_model(gpu_list, ram, entry and entry["id"])
 
 
@@ -572,7 +624,11 @@ def build_command(mode, extra=()):
     if setting("LLM_THREADS"):      # llama.cpp already defaults to the physical core count
         argv += ["-t", setting("LLM_THREADS")]
 
-    ctx = context_size(entry, capacity(gl, ram, mode) - weights(entry))
+    headroom = capacity(gl, ram, mode) - weights(entry)
+    room = igpu_room(entry, sel)
+    if room is not None:                    # on an iGPU the context must fit in GTT too
+        headroom = min(headroom, room)
+    ctx = context_size(entry, headroom)
     s = entry["sampling"]
     argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
              "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),

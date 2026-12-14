@@ -260,6 +260,7 @@ def status(extra_watts, light):
         entry, _ = hw.current_model(gpu_list, ram)
         out["modelId"] = entry["id"]
         out["model"] = entry["name"]
+        out["modelLocked"] = bool(hw.setting("LLM_MODEL"))      # the card can't switch it
         # Each mode says whether the chosen model fits there, so the card can warn before a start.
         out["modes"] = hw.modes_for(entry, gpu_list, ram)
         out["models"] = [{"id": m["id"], "name": m["name"], "fits": hw.fits(m, gpu_list, ram)}
@@ -530,6 +531,12 @@ def set_model(model_id):
         return unknown_model(model_id)
     if not hw.downloaded(entry):
         print(f"{entry['name']} isn't downloaded. Get it with: install.sh --model {model_id}", file=sys.stderr)
+        return 1
+    forced = hw.setting("LLM_MODEL")
+    if forced and forced != model_id:
+        # ~/ai/model would be written but never read: LLM_MODEL wins.
+        print(f"LLM_MODEL={forced} is set (environment or {hw.ENV_FILE}); remove it to switch models here.",
+              file=sys.stderr)
         return 1
     hw.set_model(model_id)
     sync_pi()

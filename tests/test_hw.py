@@ -2,6 +2,7 @@
 Simulates other machines by replacing hw.gpus / hw.ram_bytes / hw.cpu_info."""
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -102,6 +103,37 @@ class Parsing(unittest.TestCase):
         self.assertEqual(hw.short_name("NVIDIA GeForce RTX 3060"), "RTX 3060")
 
 
+class VramCache(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(hw, "VRAM_CACHE", os.path.join(self.dir.name, "vram.json"))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def arc(self):
+        return [dict(gpu(0, "intel", "Arc A770", None), slot="0000:03:00.0")]
+
+    def test_probed_size_is_reused_without_asking_again(self):
+        dev = "Vulkan0: Intel(R) Arc(tm) A770 Graphics (DG2) (16288 MiB, 1 MiB free)\n"
+        with mock.patch.object(hw, "list_vulkan_devices", return_value=hw.parse_vulkan_devices(dev)) as ask:
+            first = self.arc()
+            hw.fill_unknown_vram(first)              # a card not seen before: asked once
+            again = self.arc()
+            hw.fill_unknown_vram(again)              # e.g. the widget's status: from the cache
+        self.assertEqual((first[0]["vramTotalMiB"], again[0]["vramTotalMiB"]), (16288, 16288))
+        self.assertEqual(ask.call_count, 1)
+
+    def test_a_card_vulkan_cannot_size_is_not_asked_every_poll(self):
+        with mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
+            for _ in range(3):
+                hw.fill_unknown_vram(self.arc())
+            hw.fill_unknown_vram(self.arc(), probe=True)   # a start asks again
+        self.assertEqual(ask.call_count, 2)
+
+
 class Modes(unittest.TestCase):
     def test_desktop_offers_all_each_and_cpu(self):
         self.assertEqual([m["id"] for m in hw.modes(DESKTOP)], ["all", "gpu0", "gpu1", "cpu"])
@@ -168,7 +200,11 @@ class Fit(unittest.TestCase):
     def test_installer_suggests_when_nothing_usable_is_installed(self):
         self.assertEqual(self.choice(None, set()), "qwen3-30b-a3b-q3")
         self.assertEqual(self.choice("qwen3-4b", set()), "qwen3-30b-a3b-q3")       # chosen, never downloaded
-        self.assertEqual(self.choice("gone-model", {"qwen3-4b"}), "qwen3-30b-a3b-q3")
+
+    def test_installer_keeps_a_downloaded_model_without_a_saved_choice(self):
+        # An install from before ~/ai/model existed, or a setting naming a model that's gone.
+        self.assertEqual(self.choice(None, {"qwen3-4b"}), "qwen3-4b")
+        self.assertEqual(self.choice("gone-model", {"qwen3-4b"}), "qwen3-4b")
 
 
 class Plans(unittest.TestCase):
@@ -212,6 +248,22 @@ class Plans(unittest.TestCase):
         self.assertEqual(info["requested"], "gpu0")      # what gets saved: the choice, not the fallback
         argv, info = build(LAPTOP, 21.4, "gpu0", model="qwen3-4b")
         self.assertEqual((arg(argv, "--device"), info["note"]), ("Vulkan0", ""))
+
+    def test_igpu_context_fits_in_shared_memory(self):
+        # 32 GiB of RAM but 16 GiB of GTT: free RAM alone would allow a 32k context (3 GiB of
+        # cache) on top of 14.8 GiB of weights, more than the GTT holds.
+        igpu = [dict(gpu(0, "amd", "Radeon 780M", 512, True), gttMiB=16384)]
+        entry = hw.find_model("qwen3-30b-a3b-q3")
+        argv, info = build(igpu, 32, "gpu0", model="qwen3-30b-a3b-q3")
+        self.assertEqual(info["mode"], "gpu0")
+        kv = int(arg(argv, "-c")) * entry["kv_kib_per_token"] * 1024
+        self.assertLessEqual(hw.weights(entry) * 1.15 + kv, 16384 * hw.MIB)
+
+    def test_igpu_without_room_for_any_context_falls_back(self):
+        entry = hw.find_model("qwen3-30b-a3b-q3")
+        just_weights = int(hw.weights(entry) * 1.15 / hw.MIB) + 1
+        igpu = [dict(gpu(0, "amd", "Radeon 780M", 512, True), gttMiB=just_weights)]
+        self.assertTrue(hw.igpu_too_small(entry, igpu))
 
     def test_refuses_a_model_that_is_not_downloaded(self):
         with self.assertRaises(hw.ModelMissing):

@@ -148,7 +148,7 @@ BarWidget {
         var wasReady = root.info.health === "ready"
         // The light check while off leaves out what it would need the GPUs for; keep the last values.
         if (parsed.light)
-          ["modes", "preferredMode", "models", "modelId", "model"].forEach(function(k) {
+          ["modes", "preferredMode", "models", "modelId", "model", "modelLocked"].forEach(function(k) {
             if (parsed[k] === undefined && root.info[k] !== undefined) parsed[k] = root.info[k]
           })
         root.info = parsed
@@ -433,7 +433,7 @@ BarWidget {
             }
             MouseArea {
               anchors.fill: parent
-              enabled: root.pending === "" && (root.info.models || []).length > 1
+              enabled: root.pending === "" && !root.info.modelLocked && (root.info.models || []).length > 1
               cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
               onClicked: root.pickModel(modelData.id)
             }
@@ -442,7 +442,7 @@ BarWidget {
         Dim {
           width: parent.width
           wrapMode: Text.Wrap
-          text: strings.t("model.more")
+          text: strings.t(root.info.modelLocked ? "model.locked" : "model.more")
         }
       }
 

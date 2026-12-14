@@ -164,6 +164,17 @@ class Status(unittest.TestCase):
         self.assertEqual(llmctl.read_state()["mode"], "gpu0")
 
 
+class ModelSwitch(unittest.TestCase):
+    def test_refused_while_llm_model_picks_the_model(self):
+        with mock.patch.object(hw, "downloaded", return_value=True), \
+             mock.patch.object(hw, "setting", side_effect=lambda k, d=None: "qwen3-8b" if k == "LLM_MODEL" else d), \
+             mock.patch.object(hw, "set_model") as saved, \
+             mock.patch("sys.stderr") as err:
+            self.assertEqual(llmctl.set_model("qwen3-4b"), 1)       # non-zero: the card drops the pick
+        saved.assert_not_called()
+        self.assertIn("LLM_MODEL=qwen3-8b", "".join(c.args[0] for c in err.write.call_args_list))
+
+
 class Run(unittest.TestCase):
     def main(self, *args):
         with mock.patch.object(hw, "gpus", return_value=DESKTOP[:1]), \
