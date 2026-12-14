@@ -302,7 +302,7 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
   Plain `claude` is not affected. If the server isn't up yet, it tells you to
   start it.
 - **Pi agent:** merge `config/pi-models.json` into the `providers` section of
-  `~/.pi/agent/models.json`, then choose the `llama-cpp` / `local` model. Its `contextWindow` is fixed in that file, so lower it if your server runs a smaller context (the log shows it).
+  `~/.pi/agent/models.json`, then choose the `llama-cpp` / `local` model. The file describes the default Qwen4 setup (vision, 65536 context). If your server runs a text-only model such as Qwen3, remove `"image"` from `input`; if it runs a smaller context (the log shows it), lower `contextWindow`.
 
 ## Troubleshooting
 

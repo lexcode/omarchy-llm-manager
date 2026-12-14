@@ -12,10 +12,11 @@
         {
           "id": "local",
           "name": "Local LLM",
-          "contextWindow": 32768,
+          "contextWindow": 65536,
           "maxTokens": 8192,
           "input": [
-            "text"
+            "text",
+            "image"
           ],
           "reasoning": true
         }
