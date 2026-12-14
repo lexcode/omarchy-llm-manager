@@ -200,6 +200,27 @@ class ModelSwitch(unittest.TestCase):
         self.assertIn("LLM_MODEL=qwen3-8b", "".join(c.args[0] for c in err.write.call_args_list))
 
 
+class PiWhileRunning(unittest.TestCase):
+    def switch(self, pid, *argv):
+        with mock.patch.object(llmctl, "find_server", return_value=(pid, [])), \
+             mock.patch.object(llmctl, "sync_pi") as sync, \
+             mock.patch.object(llmctl, "with_state"), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "downloaded", return_value=True), \
+             mock.patch.object(hw, "setting", return_value=None), \
+             mock.patch.object(hw, "set_model"):
+            self.assertEqual(llmctl.main(["llmctl.py", *argv]), 0)
+        return sync
+
+    def test_a_running_server_keeps_pi_on_what_it_serves(self):
+        self.switch(42, "model", "qwen3-8b").assert_not_called()
+        self.switch(42, "mode", "gpu1").assert_not_called()
+
+    def test_with_the_server_off_pi_follows_the_choice(self):
+        self.switch(None, "model", "qwen3-8b").assert_called_once()
+        self.switch(None, "mode", "gpu1").assert_called_once()
+
+
 class Run(unittest.TestCase):
     def main(self, *args):
         with mock.patch.object(hw, "gpus", return_value=DESKTOP[:1]), \

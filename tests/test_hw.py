@@ -189,10 +189,21 @@ class Fit(unittest.TestCase):
         self.assertTrue(m["gpu0"]["cpuFallback"] and m["gpu0"]["fits"])
         self.assertFalse(m["cpu"]["cpuFallback"])
 
-    def choice(self, installed, on_disk):
-        with mock.patch.object(hw, "chosen_model_id", return_value=installed), \
-             mock.patch.object(hw, "downloaded", side_effect=lambda e: e["id"] in on_disk):
-            return hw.install_choice(LAPTOP, int(21.4 * hw.GIB))["id"]
+    def choice(self, installed, on_disk, pending=None):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "model.pending")
+            if pending:
+                with open(path, "w") as f:
+                    f.write(pending + "\n")
+            with mock.patch.object(hw, "PENDING_FILE", path), \
+                 mock.patch.object(hw, "chosen_model_id", return_value=installed), \
+                 mock.patch.object(hw, "downloaded", side_effect=lambda e: e["id"] in on_disk):
+                return hw.install_choice(LAPTOP, int(21.4 * hw.GIB))["id"]
+
+    def test_installer_finishes_an_interrupted_download(self):
+        self.assertEqual(self.choice("qwen3-4b", {"qwen3-4b"}, pending="qwen3-8b"), "qwen3-8b")
+        # Finished after all (the pending file outlived it): back to the installed model.
+        self.assertEqual(self.choice("qwen3-4b", {"qwen3-4b", "qwen3-8b"}, pending="qwen3-8b"), "qwen3-4b")
 
     def test_installer_keeps_the_installed_model(self):
         self.assertEqual(self.choice("qwen3-4b", {"qwen3-4b"}), "qwen3-4b")

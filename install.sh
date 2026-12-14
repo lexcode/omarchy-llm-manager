@@ -98,7 +98,8 @@ plan() {
 say "Model"
 plan ${WANTED:+--model "$WANTED"} || exit 1
 if [[ -z "$WANTED" ]] && ((ASK)); then
-  # The default is the model already installed, else the suggestion for this machine (both marked above).
+  # The default is an interrupted download, else the model already installed, else the
+  # suggestion for this machine.
   "${CTL[@]}" models | tail -n +4
   default="$MODEL_ID"
   while :; do
@@ -113,6 +114,8 @@ if [[ "$FITS" == no ]]; then
 fi
 HF="https://huggingface.co/$MODEL_REPO/resolve/main"
 mkdir -p "$AI/models"
+# Remembered until the download finishes, so a re-run after an interruption offers it again.
+echo "$MODEL_ID" > "$AI/model.pending"
 for entry in "${FILES[@]}"; do
   read -r path size <<<"$entry"
   dest="$AI/models/$(basename "$path")"
@@ -124,6 +127,7 @@ for entry in "${FILES[@]}"; do
   fi
 done
 echo "$MODEL_ID" > "$AI/model"
+rm -f "$AI/model.pending"
 
 say "Run on"
 modes="$("${CTL[@]}" modes --model "$MODEL_ID")"

@@ -27,6 +27,7 @@ AI = os.path.join(HOME, "ai")
 LLAMA_SERVER = os.path.join(AI, "llama.cpp", "llama-server")
 MODEL_DIR = os.path.join(AI, "models")
 MODEL_FILE = os.path.join(AI, "model")
+PENDING_FILE = os.path.join(AI, "model.pending")    # install.sh's pick while it downloads
 ENV_FILE = os.path.join(AI, "llm.env")
 VRAM_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")),
                           "lexcode-llm-manager", "vram.json")
@@ -538,7 +539,11 @@ def downloaded(entry):
 def install_choice(gpu_list, ram):
     """What install.sh offers by default: the model already installed (so re-running the
     installer never swaps it behind your back), else a model already downloaded, else the
-    suggestion for this machine."""
+    suggestion for this machine. A pick whose download was cut off comes first, so a re-run
+    finishes it."""
+    pending = find_model(_read_id(PENDING_FILE) or "")
+    if pending and not downloaded(pending):
+        return pending                      # an interrupted download: finish it
     current = find_model(chosen_model_id() or "")
     if current and downloaded(current):
         return current
@@ -556,8 +561,12 @@ def chosen_model_id():
     wanted = setting("LLM_MODEL")
     if wanted:
         return wanted
+    return _read_id(MODEL_FILE)
+
+
+def _read_id(path):
     try:
-        with open(MODEL_FILE) as f:
+        with open(path) as f:
             return f.read().strip() or None
     except OSError:
         return None

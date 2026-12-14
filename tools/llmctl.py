@@ -481,6 +481,13 @@ def sync_pi(ctx=None, quiet=True):
         print(f"Pi config not updated: {e}", file=sys.stderr)
 
 
+def sync_pi_unless_running():
+    """After a model or mode change. A running server keeps its model and context until it
+    restarts, and Pi must keep naming what it serves: start() syncs Pi then."""
+    if not find_server()[0]:
+        sync_pi()
+
+
 def pi(action):
     """`pi` prints the provider; `pi --write` merges it into Pi's config; `pi --sync` does so only if Pi is installed."""
     if action == "--sync":
@@ -560,7 +567,7 @@ def set_model(model_id):
               file=sys.stderr)
         return 1
     hw.set_model(model_id)
-    sync_pi()
+    sync_pi_unless_running()
     return 0
 
 
@@ -618,7 +625,7 @@ def main(argv):
             print("unknown mode; available: " + ", ".join(ids), file=sys.stderr)
             return 2
         with_state(lambda st: st.__setitem__("mode", hw.mode_key(argv[2], gl)))
-        sync_pi()                           # the context can depend on where it runs
+        sync_pi_unless_running()            # the context can depend on where it runs
     elif cmd == "model" and len(argv) > 2:
         return set_model(argv[2])
     elif cmd == "hw":
