@@ -119,18 +119,101 @@ def short_name(raw):
     return name or raw
 
 
-def _nvidia_smi():
-    """[(name, total MiB)] in nvidia-smi order, or []."""
+def _num(text, kind):
     try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=3)
-        rows = []
-        for line in r.stdout.strip().splitlines():
-            name, total = [x.strip() for x in line.rsplit(",", 1)]
-            rows.append((name, int(total)))
-        return rows
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return kind(text)
+    except ValueError:            # "[N/A]", "[Not Supported]"
+        return None
+
+
+@lru_cache(maxsize=1)
+def _nvidia_smi():
+    """[{name, total, used, watts}] in nvidia-smi order, or []. Asked once per process: the
+    card list and the live readings come from the same call, so a status poll wakes the
+    driver once, not twice."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,power.draw",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
         return []
+    rows = []
+    for line in r.stdout.strip().splitlines():
+        parts = [x.strip() for x in line.rsplit(",", 3)]
+        if len(parts) != 4:
+            continue
+        name, total, used, watts = parts
+        rows.append({"name": name, "total": _num(total, int), "used": _num(used, int), "watts": _num(watts, float)})
+    return rows
+
+
+# lspci names of AMD integrated graphics: APU codenames, and the "Radeon 780M"-style brands.
+AMD_APU = re.compile(r"\b(kaveri|kabini|mullins|carrizo|stoney|bristol|raven|picasso|dali|pollock|renoir|"
+                     r"cezanne|lucienne|barcelo|rembrandt|mendocino|van gogh|raphael|phoenix|hawk point|"
+                     r"strix|krackan|granite ridge)(?![a-z])|radeon \d{3,4}[ms]\b|radeon (vega )?graphics", re.I)
+
+
+def _pci_bus(slot):
+    """'0000:05:00.0' -> 5, or None."""
+    m = re.fullmatch(r"[0-9a-f]{4}:([0-9a-f]{2}):[0-9a-f]{2}\.[0-7]", slot, re.I)
+    return int(m.group(1), 16) if m else None
+
+
+def _render_minor(dev):
+    try:
+        return next(int(d[7:]) for d in os.listdir(f"{dev}/drm") if re.fullmatch(r"renderD\d+", d))
+    except (OSError, StopIteration):
+        return None
+
+
+def _kfd_apu_minors():
+    """Render minors of the GPUs the AMD compute driver gives no memory of their own
+    (local_mem_size 0), which is how it describes an APU."""
+    base = "/sys/class/kfd/kfd/topology/nodes"
+    out = set()
+    try:
+        nodes = os.listdir(base)
+    except OSError:
+        return out
+    for n in nodes:
+        try:
+            with open(f"{base}/{n}/properties") as f:
+                p = dict(line.split()[:2] for line in f if len(line.split()) >= 2)
+            if int(p.get("simd_count", 0)) > 0 and int(p.get("local_mem_size", -1)) == 0:
+                out.add(int(p["drm_render_minor"]))
+        except (OSError, ValueError, KeyError):
+            continue
+    return out
+
+
+def _amd_apu(dev, apus):
+    """amdgpu's own `apu` flag where the kernel has it, else the compute driver's view.
+    None when neither says."""
+    flag = read_int(f"{dev}/apu")
+    if flag is not None:
+        return flag == 1
+    minor = _render_minor(dev)
+    return True if minor is not None and minor in apus else None
+
+
+def is_integrated(vendor, raw_name, slot, vram_mib, apu=None):
+    """Whether a GPU shares system RAM rather than having its own memory.
+
+    Intel: its iGPU always sits on PCI bus 0; a discrete Arc card sits behind a PCIe port.
+    The name can't tell them apart: Core Ultra iGPUs are called "Intel Arc Graphics" too.
+    AMD: an APU's "VRAM" is a carve-out of RAM the BIOS sets, from 512 MiB up to 96 GiB
+    on Strix Halo, so its size proves nothing past a few GiB. `apu` is what the driver
+    says (True/False, None if it doesn't); without it, the codename, then a small
+    carve-out."""
+    if vendor == "nvidia":
+        return False
+    if vendor == "intel":
+        bus = _pci_bus(slot)
+        if bus is not None:
+            return bus == 0
+        return not re.search(r"\b[AB]\d{3}\b", raw_name)        # Arc A770, B580: discrete
+    if apu is not None:
+        return apu
+    return bool(AMD_APU.search(raw_name)) or vram_mib is None or vram_mib < 3072
 
 
 def gpus(probe=False):
@@ -144,28 +227,30 @@ def gpus(probe=False):
         cards = sorted((c for c in os.listdir(base) if re.fullmatch(r"card\d+", c)), key=lambda c: int(c[4:]))
     except OSError:
         return []
-    smi = None
     nv_seen = 0
+    apus = None
     out = []
     for card in cards:
         dev = f"{base}/{card}/device"
         vendor = VENDORS.get(read_int(f"{dev}/vendor"))
         if not vendor:
             continue
-        name = short_name(_lspci_name(os.path.basename(os.path.realpath(dev))))
+        slot = os.path.basename(os.path.realpath(dev))
+        raw = _lspci_name(slot)
+        name = short_name(raw)
         vram = read_int(f"{dev}/mem_info_vram_total")
         vram_mib = vram // MIB if vram else None
+        apu = None
         if vendor == "nvidia":
-            smi = _nvidia_smi() if smi is None else smi
+            smi = _nvidia_smi()
             if nv_seen < len(smi):
-                name, vram_mib = short_name(smi[nv_seen][0]), smi[nv_seen][1]
+                name = short_name(smi[nv_seen]["name"])
+                vram_mib = smi[nv_seen]["total"] or vram_mib
             nv_seen += 1
-            integrated = False
         elif vendor == "amd":
-            # An APU carves a small slice of RAM out as "VRAM"; a real card has gigabytes.
-            integrated = vram_mib is None or vram_mib < 3072
-        else:
-            integrated = "arc" not in name.lower()
+            apus = _kfd_apu_minors() if apus is None else apus
+            apu = _amd_apu(dev, apus)
+        integrated = is_integrated(vendor, raw, slot, vram_mib, apu)
         gtt = read_int(f"{dev}/mem_info_gtt_total")
         out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),
                     "integrated": integrated, "vramTotalMiB": vram_mib, "card": card,
@@ -185,23 +270,16 @@ def fill_vram(gpu_list, vdevs):
 
 def read_live(gpu_list):
     """Fill in watts and memory use. Returns copies; the input is untouched."""
-    nv = {}
-    if any(g["vendor"] == "nvidia" for g in gpu_list):
-        try:
-            r = subprocess.run(["nvidia-smi", "--query-gpu=index,power.draw,memory.used,memory.total",
-                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=3)
-            for line in r.stdout.strip().splitlines():
-                i, w, used, total = [x.strip() for x in line.split(",")]
-                nv[int(i)] = (float(w), int(used), int(total))
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            pass
+    nv = _nvidia_smi() if any(g["vendor"] == "nvidia" for g in gpu_list) else []
     out, nv_i = [], 0
     for g in gpu_list:
         g = dict(g, watts=None, vramUsedMiB=None)
         dev = f"/sys/class/drm/{g['card']}/device"
         if g["vendor"] == "nvidia":
-            if nv_i in nv:
-                g["watts"], g["vramUsedMiB"], g["vramTotalMiB"] = nv[nv_i]
+            if nv_i < len(nv):
+                row = nv[nv_i]
+                g["watts"], g["vramUsedMiB"] = row["watts"], row["used"]
+                g["vramTotalMiB"] = row["total"] or g["vramTotalMiB"]
             nv_i += 1
         else:
             hw = f"{dev}/hwmon"

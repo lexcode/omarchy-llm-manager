@@ -69,12 +69,18 @@ def find_server():
     return None, []
 
 
+def devices_from_args(args):
+    """The VulkanN names in a running llama-server's --device flag ('none' is CPU only)."""
+    dev = args[args.index("--device") + 1] if "--device" in args[:-1] else ""
+    return [d for d in dev.split(",") if d and d != "none"]
+
+
 def mode_from_args(args, gpu_list, vulkan):
     """Which run mode a running llama-server is in, from its --device flag."""
-    dev = args[args.index("--device") + 1] if "--device" in args else ""
+    dev = args[args.index("--device") + 1] if "--device" in args[:-1] else ""
     if dev == "none":
         return "cpu"
-    ids = [d for d in dev.split(",") if d]
+    ids = devices_from_args(args)
     if not ids:
         return hw.default_mode(gpu_list)
     by_dev = {v: k for k, v in vulkan.items()}
@@ -166,17 +172,25 @@ def last_error():
 
 # ---------- state ------------------------------------------------------------
 
+def read_state():
+    """The state file, without the lock or a write: writers replace it atomically."""
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    if not isinstance(st, dict):
+        st = {}
+    st.setdefault("days", {})
+    st.setdefault("mode", "")
+    return st
+
+
 def with_state(fn):
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(STATE + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            with open(STATE) as f:
-                st = json.load(f)
-        except (OSError, ValueError):
-            st = {}
-        st.setdefault("days", {})
-        st.setdefault("mode", "")
+        st = read_state()
         result = fn(st)
         tmp = STATE + ".tmp"
         with open(tmp, "w") as f:
@@ -223,11 +237,23 @@ def totals(st):
 
 def status(extra_watts, light):
     pid, args = find_server()
+    if light and not pid:
+        # The idle check while the server is off only looks for the process. Scanning the GPUs
+        # runs lspci and nvidia-smi, and nvidia-smi wakes a laptop's suspended dGPU every time.
+        print(json.dumps({"running": False, "pid": None, "port": PORT, "light": True,
+                          "energy": totals(read_state())}))
+        return
     gpu_list = hw.gpus()
-    snap = with_state(lambda st: {"mode": st["mode"], "vulkan": dict(st.get("vulkan", {}))})
-    out = {"running": bool(pid), "pid": pid, "port": PORT, "modes": hw.modes(gpu_list)}
+    vulkan = dict(read_state().get("vulkan") or {})
+    learned = None
+    if pid and any(d not in vulkan.values() for d in devices_from_args(args)) \
+            and not all(g["id"] in vulkan for g in gpu_list):
+        # A server this tool didn't start (a manual llama-server, or the old run-qwen4.sh), or
+        # the first since a CPU-only start: learn which VulkanN is which card, once.
+        learned = vulkan = hw.vulkan_map(gpu_list)
+    out = {"running": bool(pid), "pid": pid, "port": PORT, "light": light, "modes": hw.modes(gpu_list)}
     if pid:
-        out.update(mode=mode_from_args(args, gpu_list, snap["vulkan"]), startedAt=started_at(pid),
+        out.update(mode=mode_from_args(args, gpu_list, vulkan), startedAt=started_at(pid),
                    runningModel=model_from_args(args))
     if not light:
         ram = hw.ram_bytes()
@@ -265,15 +291,25 @@ def status(extra_watts, light):
     def update(st):
         if not light:
             meter(st, pid, out.get("watts"))
+        if learned:
+            st["vulkan"] = learned
         out["preferredMode"] = hw.normalize_mode(st["mode"], gpu_list)
         out["energy"] = totals(st)
-    with_state(update)
+    if light and not learned:
+        update(read_state())                # nothing to save
+    else:
+        with_state(update)
     print(json.dumps(out))
 
 
 def remember(info):
-    """Save the mode a start really used, and which VulkanN each GPU was."""
-    with_state(lambda st: st.update(mode=info["mode"], vulkan=info["vulkan"]))
+    """Save the mode a start really used, and which VulkanN each GPU was. A CPU-only start
+    doesn't look the cards up, so it keeps the map an earlier start saved."""
+    def save(st):
+        st["mode"] = info["mode"]
+        if info["vulkan"]:
+            st["vulkan"] = info["vulkan"]
+    with_state(save)
 
 
 def start(mode):
@@ -344,9 +380,11 @@ def write_pi(cfg):
         cur = {}
     if not isinstance(cur, dict):
         raise ValueError(f"{PI_MODELS} isn't a JSON object")
-    if cur.get("providers", {}).get("llama-cpp") == cfg["providers"]["llama-cpp"]:
+    if not isinstance(cur.setdefault("providers", {}), dict):
+        raise ValueError(f'"providers" in {PI_MODELS} isn\'t a JSON object')
+    if cur["providers"].get("llama-cpp") == cfg["providers"]["llama-cpp"]:
         return False
-    cur.setdefault("providers", {})["llama-cpp"] = cfg["providers"]["llama-cpp"]
+    cur["providers"]["llama-cpp"] = cfg["providers"]["llama-cpp"]
     os.makedirs(PI_DIR, exist_ok=True)
     mode = os.stat(PI_MODELS).st_mode & 0o777 if os.path.exists(PI_MODELS) else 0o600
     tmp = PI_MODELS + ".tmp"
@@ -369,7 +407,7 @@ def sync_pi(ctx=None, quiet=True):
         if not quiet:
             print(f"llama-cpp: {entry['name']} ({hw.alias(entry)}), context {ctx}, "
                   f"{'updated' if changed else 'already up to date'} in {PI_MODELS}")
-    except (OSError, ValueError) as e:
+    except Exception as e:  # noqa: BLE001 -- start and run call this; nothing here may stop them
         print(f"Pi config not updated: {e}", file=sys.stderr)
 
 

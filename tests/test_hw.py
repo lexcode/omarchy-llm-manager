@@ -60,6 +60,34 @@ class Parsing(unittest.TestCase):
         hw.fill_vram(gl, hw.parse_vulkan_devices(LIST_DEVICES))
         self.assertEqual((gl[0]["vramTotalMiB"], gl[1]["vramTotalMiB"]), (12288, None))
 
+    def test_core_ultra_arc_graphics_is_integrated(self):
+        self.assertTrue(hw.is_integrated("intel", "Meteor Lake-P [Intel Arc Graphics]", "0000:00:02.0", None))
+        self.assertTrue(hw.is_integrated("intel", "Lunar Lake [Intel Arc Graphics 130V / 140V]", "0000:00:02.0", None))
+        self.assertFalse(hw.is_integrated("intel", "DG2 [Arc A770]", "0000:03:00.0", None))
+        self.assertTrue(hw.is_integrated("intel", "Alder Lake-P GT2 [Iris Xe Graphics]", "0000:00:02.0", None))
+
+    def test_amd_apu_with_a_big_carve_out_is_integrated(self):
+        self.assertTrue(hw.is_integrated("amd", "Phoenix1", "0000:c4:00.0", 8192))
+        self.assertTrue(hw.is_integrated("amd", "Strix Halo [Radeon Graphics / Radeon 8050S / Radeon 8060S]",
+                                         "0000:c5:00.0", 98304))
+        self.assertTrue(hw.is_integrated("amd", "Rembrandt [Radeon 680M]", "0000:e5:00.0", 4096))
+        self.assertTrue(hw.is_integrated("amd", "Device 1900", "0000:c5:00.0", 8192, apu=True))   # driver says so
+        self.assertTrue(hw.is_integrated("amd", "Device 1234", "0000:05:00.0", 512))     # small carve-out
+        self.assertFalse(hw.is_integrated("amd", "Navi 44 [Radeon RX 9060 XT]", "0000:05:00.0", 16304, apu=False))
+
+    def test_amd_cards_stay_discrete(self):
+        for raw, mib in (("Navi 44 [Radeon RX 9060 XT]", 16304), ("Vega 10 XT [Radeon RX Vega 64]", 8176),
+                         ("Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M]", 24560), ("Device 7590", 16304)):
+            self.assertFalse(hw.is_integrated("amd", raw, "0000:05:00.0", mib), raw)
+
+    def test_nvidia_smi_rows_survive_missing_readings(self):
+        out = "NVIDIA GeForce RTX 3060, 12288, 9000, [N/A]\n"
+        hw._nvidia_smi.cache_clear()
+        with mock.patch("subprocess.run", return_value=mock.Mock(stdout=out)):
+            rows = hw._nvidia_smi()
+        hw._nvidia_smi.cache_clear()
+        self.assertEqual(rows, [{"name": "NVIDIA GeForce RTX 3060", "total": 12288, "used": 9000, "watts": None}])
+
     def test_short_name(self):
         self.assertEqual(hw.short_name("Navi 44 [Radeon RX 9060 XT]"), "RX 9060 XT")
         self.assertEqual(hw.short_name("NVIDIA GeForce RTX 3060"), "RTX 3060")

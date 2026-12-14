@@ -47,8 +47,11 @@ BarWidget {
   readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "")
   readonly property string modelId: chosenModel !== "" ? chosenModel : (info.modelId || "")
   readonly property var modeInfo: (info.modes || []).filter(function(m) { return m.id === root.mode })[0] || null
-  // Running, but on another mode or model than the one picked: offer a restart.
-  readonly property bool needsRestart: running && ((!!info.mode && mode !== info.mode)
+  // Running, but on another mode or model than the one picked: offer a restart. A mode whose
+  // iGPU is too small for the model runs on the CPU, so "cpu" is what it looks like running.
+  readonly property bool modeMatches: !info.mode || mode === info.mode
+    || (info.mode === "cpu" && !!modeInfo && !!modeInfo.cpuFallback)
+  readonly property bool needsRestart: running && (!modeMatches
     || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel))
   readonly property string phase: {
     if (pending === "stop") return "stopping"
@@ -94,9 +97,14 @@ BarWidget {
     statusProc.running = true
   }
 
-  function act(args) {
-    if (actionProc.running) return
-    actionProc.command = ["python3", tool].concat(args)
+  // Actions run one at a time, in the order they were asked for. `mode` and `model` can take
+  // a while (they size the context for Pi), so a click that lands meanwhile waits its turn
+  // instead of being dropped while the card already shows it.
+  property var queue: []
+  function act(args) { run(["python3", tool].concat(args)) }
+  function run(command) {
+    if (actionProc.running) { queue = queue.concat([command]); return }
+    actionProc.command = command
     actionProc.running = true
   }
 
@@ -114,8 +122,7 @@ BarWidget {
   function restart() {
     pending = "start"
     notifyWhenReady = true
-    actionProc.command = ["sh", "-c", 'python3 "$1" stop && python3 "$1" start "$2"', "sh", tool, mode]
-    actionProc.running = true
+    run(["sh", "-c", 'python3 "$1" stop && python3 "$1" start "$2"', "sh", tool, mode])
   }
 
   function pickMode(m) {
@@ -139,6 +146,11 @@ BarWidget {
         var parsed
         try { parsed = JSON.parse(String(text || "")) } catch (e) { return }
         var wasReady = root.info.health === "ready"
+        // The light check while off leaves out what it would need the GPUs for; keep the last values.
+        if (parsed.light)
+          ["modes", "preferredMode", "models", "modelId", "model"].forEach(function(k) {
+            if (parsed[k] === undefined && root.info[k] !== undefined) parsed[k] = root.info[k]
+          })
         root.info = parsed
         root.nowMs = Date.now()
         if (root.pending === "start" && parsed.running) root.pending = ""
@@ -163,7 +175,16 @@ BarWidget {
 
   Process {
     id: actionProc
-    onExited: {
+    onExited: function(exitCode) {
+      // A model switch that failed (not downloaded, unknown) mustn't stay shown as picked.
+      var c = actionProc.command
+      if (exitCode !== 0 && c[2] === "model" && root.chosenModel === c[3]) root.chosenModel = ""
+      if (root.queue.length > 0) {
+        var next = root.queue[0]
+        root.queue = root.queue.slice(1)
+        Qt.callLater(root.run, next)        // after the process has fully wound down
+        return
+      }
       root.poll()
       // A start that dies during loading (out of memory, bad flag) leaves no
       // process behind; give it a moment, then drop the spinner state.

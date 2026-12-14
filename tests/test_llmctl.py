@@ -69,6 +69,15 @@ class PiConfig(unittest.TestCase):
             llmctl.sync_pi(32768)           # must not raise: it runs inside start
         self.assertIn("not updated", "".join(c.args[0] for c in err.write.call_args_list))
 
+    def test_providers_that_is_not_an_object_is_refused_not_crashed_on(self):
+        with open(self.path, "w") as f:
+            f.write('{"providers": []}')
+        with self.assertRaises(ValueError):
+            llmctl.write_pi(CFG)
+        with mock.patch.object(hw, "current_model", return_value=(hw.find_model("qwen3-4b"), True)), \
+             mock.patch("sys.stderr"):
+            llmctl.sync_pi(32768)           # start calls this before launching: must not raise
+
     def test_context_comes_from_the_server_only_if_it_runs_this_model(self):
         q4b, q30 = hw.find_model("qwen3-4b"), hw.find_model("qwen3-30b-a3b-q3")
         running = (123, ["llama-server", "-m", "/x/" + os.path.basename(q30["files"][0]["path"])])
@@ -78,6 +87,58 @@ class PiConfig(unittest.TestCase):
              mock.patch.object(hw, "build_command", return_value=([], {"ctx": 32768})):
             self.assertEqual(llmctl.pi_ctx(q30), 99999)     # the running model: what the server says
             self.assertEqual(llmctl.pi_ctx(q4b), 32768)     # just switched: what its next start will use
+
+
+DESKTOP = [{"id": "gpu0", "index": 0, "vendor": "amd", "name": "RX 9060 XT", "integrated": False,
+            "vramTotalMiB": 16304, "card": "card0"},
+           {"id": "gpu1", "index": 1, "vendor": "nvidia", "name": "RTX 3060", "integrated": False,
+            "vramTotalMiB": 12288, "card": "card1"}]
+
+
+class Status(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.multiple(llmctl, STATE_DIR=self.dir.name,
+                                         STATE=os.path.join(self.dir.name, "energy.json"))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def status(self, server, light=False):
+        with mock.patch.object(llmctl, "find_server", return_value=server), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP) as gpus, \
+             mock.patch.object(hw, "vulkan_map", return_value={"gpu0": "Vulkan0", "gpu1": "Vulkan1"}) as vmap, \
+             mock.patch.object(hw, "read_live", side_effect=lambda gl: [dict(g, watts=None) for g in gl]), \
+             mock.patch.object(llmctl, "started_at", return_value=0), \
+             mock.patch.object(llmctl, "health", return_value="loading"), \
+             mock.patch.object(llmctl, "last_speed", return_value=None), \
+             mock.patch("builtins.print") as out:
+            llmctl.status(0, light)
+        return json.loads(out.call_args.args[0]), gpus, vmap
+
+    def test_light_check_with_the_server_off_leaves_the_gpus_alone(self):
+        out, gpus, _ = self.status((None, []), light=True)
+        gpus.assert_not_called()                    # nvidia-smi would wake a sleeping dGPU
+        self.assertFalse(out["running"])
+        self.assertFalse(os.path.exists(llmctl.STATE))
+
+    def test_server_started_elsewhere_gets_its_real_mode(self):
+        # The old run-qwen4.sh, amd only, from before this tool saved a Vulkan map.
+        old = (42, ["llama-server", "--device", "Vulkan0", "--port", "8888"])
+        out, _, vmap = self.status(old)
+        self.assertEqual(out["mode"], "gpu0")
+        self.assertEqual([g["inUse"] for g in out["gpus"]], [True, False])
+        out, _, vmap = self.status(old)             # learned once, then read from the state file
+        vmap.assert_not_called()
+        self.assertEqual(out["mode"], "gpu0")
+
+    def test_cpu_start_keeps_the_saved_map(self):
+        llmctl.remember({"mode": "all", "vulkan": {"gpu0": "Vulkan1", "gpu1": "Vulkan0"}})
+        llmctl.remember({"mode": "cpu", "vulkan": {}})
+        st = llmctl.read_state()
+        self.assertEqual((st["mode"], st["vulkan"]["gpu0"]), ("cpu", "Vulkan1"))
 
 
 if __name__ == "__main__":
