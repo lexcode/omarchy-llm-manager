@@ -109,7 +109,7 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
         avail, estimate = st["ctxBytes"][key], True
     else:
         avail, estimate = hw.estimate_ctx_budget(entry, gpu_list, ram, mode), True
-    value = running_ctx if running_ctx and not chosen else hw.default_ctx(entry, gpu_list, ram, mode)
+    value = running_ctx if running_ctx and not chosen else hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
     if estimate and not chosen:
         avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
     return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
@@ -326,6 +326,8 @@ def status(extra_watts, light):
         ctx_mode = hw.normalize_mode(st0["mode"], gpu_list)
         if pid:
             ctx_mode = out["mode"]
+        elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
+            ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
         out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if pid else None, st0)
         if pid:
             out["health"] = health()
@@ -387,7 +389,7 @@ def start(mode):
         mode = with_state(lambda st: st["mode"])
     need_server()
     try:
-        argv, info = hw.build_command(mode)
+        argv, info = hw.build_command(mode, measured=read_state().get("ctxBytes"))
     except hw.ModelMissing as e:
         log_line(f"error: {e}")             # the widget shows the log's last error
         print(e, file=sys.stderr)
@@ -416,7 +418,7 @@ def need_server():
 def run(mode, extra):
     need_server()
     try:
-        argv, info = hw.build_command(mode, extra)
+        argv, info = hw.build_command(mode, extra, read_state().get("ctxBytes"))
     except hw.ModelMissing as e:
         print(e, file=sys.stderr)
         sys.exit(1)
@@ -455,7 +457,7 @@ def pi_ctx(entry):
     mode = hw.normalize_mode(with_state(lambda st: st["mode"]), gl)
     if hw.igpu_too_small(entry, hw.selected(mode, gl)):
         mode = "cpu"
-    return hw.default_ctx(entry, gl, ram, mode)
+    return hw.default_ctx(entry, gl, ram, mode, read_state().get("ctxBytes"))
 
 
 def merge_provider(cur, ours):

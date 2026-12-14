@@ -636,10 +636,12 @@ def set_ctx(tokens):
     os.replace(CTX_FILE + ".tmp", CTX_FILE)
 
 
-def context_size(entry, headroom):
-    want, _ = chosen_ctx()
+def context_size(entry, headroom, cap=None):
+    """`cap` (tokens) limits the slider's pick; LLM_CTX is the user's word and is never capped."""
+    want, locked = chosen_ctx()
     if want:
-        return min(want, ctx_steps(entry)[-1])      # a pick made for another model or mode may not fit this one
+        want = min(want, ctx_steps(entry)[-1])
+        return want if locked or cap is None else min(want, max(cap, ctx_steps(entry)[0]))
     budget = max(0, headroom) * 0.6
     fit = [c for c in CTX_STEPS if c <= entry.get("max_ctx", CTX_STEPS[-1]) and c * entry["kv_kib_per_token"] * 1024 <= budget]
     return fit[-1] if fit else CTX_STEPS[0]
@@ -698,17 +700,22 @@ def ram_available():
     return 0
 
 
-def default_ctx(entry, gpu_list, ram, mode):
-    """The context a start would use for `mode` on this machine (the slider's pick, else automatic)."""
+def default_ctx(entry, gpu_list, ram, mode, measured=None):
+    """The context a start would use for `mode` on this machine (the slider's pick, else automatic).
+    A pick made for another model or mode is held to what fits here: `measured` (bytes per
+    "model|mode", from earlier runs) or else the estimate."""
     sel = selected(mode, gpu_list)
     headroom = capacity(gpu_list, ram, mode) - weights(entry)
     room = igpu_room(entry, sel)
     if room is not None:
         headroom = min(headroom, room)
-    return context_size(entry, headroom)
+    avail = (measured or {}).get(f"{entry['id']}|{mode}")
+    if avail is None:
+        avail = estimate_ctx_budget(entry, gpu_list, ram, mode)
+    return context_size(entry, headroom, ctx_limit(entry, avail))
 
 
-def build_command(mode, extra=()):
+def build_command(mode, extra=(), measured=None):
     """The full llama-server argv for `mode` on this machine. Returns (argv, info)."""
     gl = gpus(probe=True)
     ram = ram_bytes()
@@ -746,7 +753,7 @@ def build_command(mode, extra=()):
     if setting("LLM_THREADS"):      # llama.cpp already defaults to the physical core count
         argv += ["-t", setting("LLM_THREADS")]
 
-    ctx = default_ctx(entry, gl, ram, mode)
+    ctx = default_ctx(entry, gl, ram, mode, measured)
     s = entry["sampling"]
     argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
              "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),

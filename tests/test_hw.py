@@ -366,7 +366,8 @@ class ContextSlider(unittest.TestCase):
             self.assertEqual(hw.chosen_ctx(), (131072, False))
             with mock.patch.dict(os.environ, {"LLM_CTX": "8192"}):
                 self.assertEqual(hw.chosen_ctx(), (8192, True))
-            argv, _ = build(DESKTOP, 31, "all")
+            with mock.patch.object(hw, "estimate_ctx_budget", return_value=64 * hw.GIB):   # as if measured to fit
+                argv, _ = build(DESKTOP, 31, "all")
             self.assertEqual(arg(argv, "-c"), "131072")
             hw.set_ctx(None)
             self.assertEqual(hw.chosen_ctx(), (None, False))
@@ -376,6 +377,16 @@ class ContextSlider(unittest.TestCase):
         with mock.patch.object(hw, "CTX_FILE", os.path.join(tempfile.gettempdir(), "no-such-ctx")):
             with mock.patch.object(hw, "chosen_ctx", return_value=(262144, False)):
                 self.assertEqual(hw.context_size(small, 0), 32768)
+
+    def test_start_holds_a_stale_pick_to_what_fits(self):
+        with mock.patch.object(hw, "chosen_ctx", return_value=(1048576, False)):
+            key = f"{self.ENTRY['id']}|all"
+            small = hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", {key: 2 * hw.GIB})
+            self.assertEqual(small, hw.ctx_limit(self.ENTRY, 2 * hw.GIB))
+            self.assertLess(small, hw.ctx_steps(self.ENTRY)[-1])
+        with mock.patch.object(hw, "chosen_ctx", return_value=(1048576, True)):     # LLM_CTX is never capped
+            self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", {key: 2 * hw.GIB}),
+                             hw.ctx_steps(self.ENTRY)[-1])
 
     def test_stopped_estimate_is_gpu_aware(self):
         gpu_run = hw.estimate_ctx_budget(self.ENTRY, DESKTOP, 31 * hw.GIB, "all")
