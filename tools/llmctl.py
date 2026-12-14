@@ -172,6 +172,27 @@ def last_error():
 
 # ---------- state ------------------------------------------------------------
 
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def saved_vulkan(st, gpu_list):
+    """The saved VulkanN of each GPU, as {gpu id: VulkanN}. Only from this boot: Vulkan's device
+    order, like the cards', can change across reboots, and a map from before isn't trusted."""
+    if st.get("vulkanBoot") != boot_id() or not isinstance(st.get("vulkan"), dict):
+        return {}
+    return hw.id_map(st["vulkan"], gpu_list)
+
+
+def save_vulkan(st, vmap_by_slot):
+    st["vulkan"] = vmap_by_slot
+    st["vulkanBoot"] = boot_id()
+
+
 def read_state():
     """The state file, without the lock or a write: writers replace it atomically."""
     try:
@@ -244,7 +265,7 @@ def status(extra_watts, light):
                           "energy": totals(read_state())}))
         return
     gpu_list = hw.gpus()
-    vulkan = dict(read_state().get("vulkan") or {})
+    vulkan = saved_vulkan(read_state(), gpu_list)
     learned = None
     if pid and any(d not in vulkan.values() for d in devices_from_args(args)) \
             and not all(g["id"] in vulkan for g in gpu_list):
@@ -293,7 +314,7 @@ def status(extra_watts, light):
         if not light:
             meter(st, pid, out.get("watts"))
         if learned:
-            st["vulkan"] = learned
+            save_vulkan(st, hw.slot_map(learned, gpu_list))
         out["preferredMode"] = hw.normalize_mode(st["mode"], gpu_list)
         out["energy"] = totals(st)
     if light and not learned:
@@ -307,9 +328,9 @@ def remember(info):
     """Save the mode the user chose (not a one-off CPU fallback), and which VulkanN each GPU
     was. A CPU-only start doesn't look the cards up, so it keeps the map an earlier start saved."""
     def save(st):
-        st["mode"] = info.get("requested") or info["mode"]
-        if info["vulkan"]:
-            st["vulkan"] = info["vulkan"]
+        st["mode"] = info.get("requestedKey") or info.get("requested") or info["mode"]
+        if info.get("vulkanBySlot"):
+            save_vulkan(st, info["vulkanBySlot"])
     with_state(save)
 
 
@@ -591,11 +612,12 @@ def main(argv):
     elif cmd == "stop":
         stop()
     elif cmd == "mode" and len(argv) > 2:
-        ids = mode_ids(hw.gpus())
+        gl = hw.gpus()
+        ids = mode_ids(gl)
         if argv[2] not in ids:
             print("unknown mode; available: " + ", ".join(ids), file=sys.stderr)
             return 2
-        with_state(lambda st: st.__setitem__("mode", argv[2]))
+        with_state(lambda st: st.__setitem__("mode", hw.mode_key(argv[2], gl)))
         sync_pi()                           # the context can depend on where it runs
     elif cmd == "model" and len(argv) > 2:
         return set_model(argv[2])

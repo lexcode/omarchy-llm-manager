@@ -400,12 +400,34 @@ def default_mode(gpu_list):
     return "all" if len(d) >= 2 else d[0]["id"] if d else "cpu"
 
 
+# gpuN follows the kernel's card order, which can change between boots on a machine with
+# two GPUs. What is saved names the card by its PCI slot instead ("pci:0000:03:00.0").
+
+def mode_key(mode, gpu_list):
+    """The form of `mode` to save: a GPU by its PCI slot, anything else as it is."""
+    g = next((g for g in gpu_list if g["id"] == mode), None)
+    return f"pci:{g['slot']}" if g and g.get("slot") else mode
+
+
+def slot_map(vmap, gpu_list):
+    """{gpu id: VulkanN} -> {PCI slot: VulkanN}, for saving."""
+    by_id = {g["id"]: g.get("slot") or g["id"] for g in gpu_list}
+    return {by_id[k]: v for k, v in vmap.items() if k in by_id}
+
+
+def id_map(saved, gpu_list):
+    """A saved {PCI slot: VulkanN} -> {gpu id: VulkanN} for this boot's card order."""
+    return {g["id"]: saved[g.get("slot") or g["id"]] for g in gpu_list if (g.get("slot") or g["id"]) in saved}
+
+
 def resolve_mode(word, gpu_list):
-    """A mode id for `word`: one of modes(), or a word a past version saved ('both', 'amd',
-    'nvidia'). None when it means nothing on this machine."""
+    """A mode id for `word`: one of modes(), a saved 'pci:SLOT', or a word a past version saved
+    ('both', 'amd', 'nvidia'). None when it means nothing on this machine."""
     ids = {m["id"] for m in modes(gpu_list)}
     if word in ids:
         return word
+    if word and word.startswith("pci:"):
+        return next((g["id"] for g in gpu_list if g.get("slot") == word[4:]), None)
     if word == "both":
         return "all" if "all" in ids else default_mode(gpu_list)
     # Old 'amd' / 'nvidia' meant the graphics card, so prefer a discrete GPU over an APU.
@@ -633,7 +655,8 @@ def build_command(mode, extra=()):
     argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
              "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),
              "--alias", alias(entry), "--host", "127.0.0.1", "--port", str(PORT)] + entry["args"] + list(extra)
-    return argv, {"mode": mode, "requested": requested, "model": entry["id"], "modelName": entry["name"], "fits": ok,
+    return argv, {"mode": mode, "requested": requested, "requestedKey": mode_key(requested, gl),
+                  "vulkanBySlot": slot_map(vmap, gl), "model": entry["id"], "modelName": entry["name"], "fits": ok,
                   "ctx": ctx, "vulkan": vmap, "note": note}
 
 

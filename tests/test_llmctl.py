@@ -109,9 +109,11 @@ class PiConfig(unittest.TestCase):
 
 
 DESKTOP = [{"id": "gpu0", "index": 0, "vendor": "amd", "name": "RX 9060 XT", "integrated": False,
-            "vramTotalMiB": 16304, "card": "card0"},
+            "vramTotalMiB": 16304, "card": "card0", "slot": "0000:03:00.0"},
            {"id": "gpu1", "index": 1, "vendor": "nvidia", "name": "RTX 3060", "integrated": False,
-            "vramTotalMiB": 12288, "card": "card1"}]
+            "vramTotalMiB": 12288, "card": "card1", "slot": "0000:07:00.0"}]
+# The same two cards after a reboot that probed them the other way round.
+SWAPPED = [dict(DESKTOP[1], id="gpu0", index=0, card="card0"), dict(DESKTOP[0], id="gpu1", index=1, card="card1")]
 
 
 class Status(unittest.TestCase):
@@ -125,10 +127,10 @@ class Status(unittest.TestCase):
         self.patch.stop()
         self.dir.cleanup()
 
-    def status(self, server, light=False):
+    def status(self, server, light=False, gl=DESKTOP, vmap=None):
         with mock.patch.object(llmctl, "find_server", return_value=server), \
-             mock.patch.object(hw, "gpus", return_value=DESKTOP) as gpus, \
-             mock.patch.object(hw, "vulkan_map", return_value={"gpu0": "Vulkan0", "gpu1": "Vulkan1"}) as vmap, \
+             mock.patch.object(hw, "gpus", return_value=gl) as gpus, \
+             mock.patch.object(hw, "vulkan_map", return_value=vmap or {"gpu0": "Vulkan0", "gpu1": "Vulkan1"}) as vmap, \
              mock.patch.object(hw, "read_live", side_effect=lambda gl: [dict(g, watts=None) for g in gl]), \
              mock.patch.object(llmctl, "started_at", return_value=0), \
              mock.patch.object(llmctl, "health", return_value="loading"), \
@@ -154,14 +156,37 @@ class Status(unittest.TestCase):
         self.assertEqual(out["mode"], "gpu0")
 
     def test_cpu_start_keeps_the_saved_map(self):
-        llmctl.remember({"mode": "all", "vulkan": {"gpu0": "Vulkan1", "gpu1": "Vulkan0"}})
-        llmctl.remember({"mode": "cpu", "vulkan": {}})
+        llmctl.remember({"mode": "all", "vulkanBySlot": {"0000:03:00.0": "Vulkan1", "0000:07:00.0": "Vulkan0"}})
+        llmctl.remember({"mode": "cpu", "vulkanBySlot": {}})
         st = llmctl.read_state()
-        self.assertEqual((st["mode"], st["vulkan"]["gpu0"]), ("cpu", "Vulkan1"))
+        self.assertEqual((st["mode"], llmctl.saved_vulkan(st, DESKTOP)["gpu0"]), ("cpu", "Vulkan1"))
 
     def test_cpu_fallback_keeps_the_chosen_mode(self):
-        llmctl.remember({"mode": "cpu", "requested": "gpu0", "vulkan": {}})
-        self.assertEqual(llmctl.read_state()["mode"], "gpu0")
+        llmctl.remember({"mode": "cpu", "requested": "gpu0", "requestedKey": "pci:0000:03:00.0", "vulkanBySlot": {}})
+        self.assertEqual(llmctl.read_state()["mode"], "pci:0000:03:00.0")
+
+    def test_saved_choices_follow_the_card_when_the_order_changes(self):
+        # Chosen and started on the RX 9060 XT, then a reboot makes it gpu1.
+        llmctl.remember({"mode": "gpu0", "requestedKey": hw.mode_key("gpu0", DESKTOP),
+                         "vulkanBySlot": hw.slot_map({"gpu0": "Vulkan0", "gpu1": "Vulkan1"}, DESKTOP)})
+        st = llmctl.read_state()
+        self.assertEqual(hw.normalize_mode(st["mode"], SWAPPED), "gpu1")
+        self.assertEqual(llmctl.saved_vulkan(st, SWAPPED), {"gpu0": "Vulkan1", "gpu1": "Vulkan0"})
+
+    def test_a_map_from_an_earlier_boot_is_learned_again(self):
+        llmctl.remember({"mode": "all", "vulkanBySlot": hw.slot_map({"gpu0": "Vulkan0", "gpu1": "Vulkan1"}, DESKTOP)})
+        server = (42, ["llama-server", "--device", "Vulkan0", "--port", "8888"])
+        with mock.patch.object(llmctl, "boot_id", return_value="another-boot"):
+            # After the reboot Vulkan0 is the RTX 3060, which is now card0.
+            out, _, vmap = self.status(server, gl=SWAPPED, vmap={"gpu0": "Vulkan0", "gpu1": "Vulkan1"})
+        vmap.assert_called_once()
+        self.assertEqual(out["mode"], "gpu0")
+        self.assertEqual([g["name"] for g in out["gpus"] if g["inUse"]], ["RTX 3060"])
+
+    def test_old_state_saved_by_gpu_number_is_not_trusted(self):
+        with open(llmctl.STATE, "w") as f:
+            json.dump({"mode": "gpu1", "vulkan": {"gpu0": "Vulkan1", "gpu1": "Vulkan0"}}, f)
+        self.assertEqual(llmctl.saved_vulkan(llmctl.read_state(), DESKTOP), {})
 
 
 class ModelSwitch(unittest.TestCase):

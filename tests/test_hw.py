@@ -12,7 +12,7 @@ import hw  # noqa: E402
 
 def gpu(i, vendor, name, mib, integrated=False):
     return {"id": f"gpu{i}", "index": i, "vendor": vendor, "name": name, "integrated": integrated,
-            "vramTotalMiB": mib, "card": f"card{i}"}
+            "vramTotalMiB": mib, "card": f"card{i}", "slot": f"0000:0{i + 3}:00.0"}
 
 
 DESKTOP = [gpu(0, "amd", "RX 9060 XT", 16304), gpu(1, "nvidia", "RTX 3060", 12288)]

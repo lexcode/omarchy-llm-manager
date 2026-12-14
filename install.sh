@@ -23,6 +23,12 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 CTL=(python3 "$REPO/tools/llmctl.py")
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
+# Everything from here on asks tools/llmctl.py about the machine, so Python comes first.
+if ! command -v python3 >/dev/null 2>&1; then
+  say "Python"
+  omarchy pkg add python
+fi
+
 WANTED="" MODE="" ASK=1
 [[ -t 0 ]] || ASK=0
 while (($#)); do
