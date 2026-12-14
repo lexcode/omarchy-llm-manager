@@ -5,13 +5,14 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Bar pill for the local llama-server started by ~/ai/run-qwen4.sh.
+// Bar pill for the local llama-server (the same one ~/ai/run-llm.sh starts).
 //
-// Left click opens a card to start/stop it, pick the GPUs, and read the
-// electricity it has used. Right click starts or stops it straight away.
+// Left click opens a card to start/stop it, pick the model and where it runs
+// (the choices come from this machine's hardware), and read the electricity it
+// has used. Right click starts or stops it straight away.
 //
-// All the real work is in tools/llmctl.py: it finds the server, reads both
-// GPUs' power, and meters energy into a state file, so totals survive a shell
+// All the real work is in tools/llmctl.py: it finds the server, reads each
+// GPU's power, and meters energy into a state file, so totals survive a shell
 // reload. This file only polls it: every 3 s while the server runs or the card
 // is open, otherwise a light check every 15 s that only looks for the process
 // (so a server started from a terminal still shows up).
@@ -38,11 +39,20 @@ BarWidget {
   property bool popupOpen: false
   property string pending: ""        // "start" | "stop" while an action runs
   property string chosenMode: ""     // user's pick in the card; "" = follow saved
+  property string chosenModel: ""    // model picked in the card until status confirms it
   property bool notifyWhenReady: false
   property double nowMs: Date.now()
 
   readonly property bool running: info.running === true
-  readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "both")
+  readonly property string mode: chosenMode !== "" ? chosenMode : (info.preferredMode || "")
+  readonly property string modelId: chosenModel !== "" ? chosenModel : (info.modelId || "")
+  readonly property var modeInfo: (info.modes || []).filter(function(m) { return m.id === root.mode })[0] || null
+  // Running, but on another mode or model than the one picked: offer a restart. A mode whose
+  // iGPU is too small for the model runs on the CPU, so "cpu" is what it looks like running.
+  readonly property bool modeMatches: !info.mode || mode === info.mode
+    || (info.mode === "cpu" && !!modeInfo && !!modeInfo.cpuFallback)
+  readonly property bool needsRestart: running && (!modeMatches
+    || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel))
   readonly property string phase: {
     if (pending === "stop") return "stopping"
     if (!running) return pending === "start" ? "starting" : "off"
@@ -87,9 +97,14 @@ BarWidget {
     statusProc.running = true
   }
 
-  function act(args) {
-    if (actionProc.running) return
-    actionProc.command = ["python3", tool].concat(args)
+  // Actions run one at a time, in the order they were asked for. `mode` and `model` can take
+  // a while (they size the context for Pi), so a click that lands meanwhile waits its turn
+  // instead of being dropped while the card already shows it.
+  property var queue: []
+  function act(args) { run(["python3", tool].concat(args)) }
+  function run(command) {
+    if (actionProc.running) { queue = queue.concat([command]); return }
+    actionProc.command = command
     actionProc.running = true
   }
 
@@ -107,13 +122,18 @@ BarWidget {
   function restart() {
     pending = "start"
     notifyWhenReady = true
-    actionProc.command = ["sh", "-c", 'python3 "$1" stop && python3 "$1" start "$2"', "sh", tool, mode]
-    actionProc.running = true
+    run(["sh", "-c", 'python3 "$1" stop && python3 "$1" start "$2"', "sh", tool, mode])
   }
 
   function pickMode(m) {
     chosenMode = m
     if (!running) act(["mode", m])
+  }
+  // Takes effect at the next start; while running, the card offers a restart.
+  function pickModel(id) {
+    if (id === modelId) return
+    chosenModel = id
+    act(["model", id])
   }
 
   onPopupOpenChanged: if (popupOpen) { nowMs = Date.now(); poll() }
@@ -126,11 +146,17 @@ BarWidget {
         var parsed
         try { parsed = JSON.parse(String(text || "")) } catch (e) { return }
         var wasReady = root.info.health === "ready"
+        // The light check while off leaves out what it would need the GPUs for; keep the last values.
+        if (parsed.light)
+          ["modes", "preferredMode", "models", "modelId", "model", "modelLocked"].forEach(function(k) {
+            if (parsed[k] === undefined && root.info[k] !== undefined) parsed[k] = root.info[k]
+          })
         root.info = parsed
         root.nowMs = Date.now()
         if (root.pending === "start" && parsed.running) root.pending = ""
         if (root.pending === "stop" && !parsed.running) root.pending = ""
         if (root.chosenMode !== "" && root.chosenMode === parsed.preferredMode && !parsed.running) root.chosenMode = ""
+        if (root.chosenModel !== "" && root.chosenModel === parsed.modelId) root.chosenModel = ""
         if (root.autoStopMinutes > 0 && parsed.running && parsed.health === "ready" && root.pending === ""
             && parsed.idleSeconds !== undefined && parsed.idleSeconds >= root.autoStopMinutes * 60) {
           var w = parsed.watts || 0
@@ -141,7 +167,7 @@ BarWidget {
         if (parsed.health === "ready" && !wasReady && root.notifyWhenReady) {
           root.notifyWhenReady = false
           Quickshell.execDetached(["notify-send", "-a", "LLM Manager", "-i", "dialog-information",
-                                   "Local LLM", strings.t("notify.ready").arg(parsed.port)])
+                                   "Local LLM", strings.t("notify.ready").arg(parsed.model || strings.t("title")).arg(parsed.port)])
         }
       }
     }
@@ -149,7 +175,16 @@ BarWidget {
 
   Process {
     id: actionProc
-    onExited: {
+    onExited: function(exitCode) {
+      // A model switch that failed (not downloaded, unknown) mustn't stay shown as picked.
+      var c = actionProc.command
+      if (exitCode !== 0 && c[2] === "model" && root.chosenModel === c[3]) root.chosenModel = ""
+      if (root.queue.length > 0) {
+        var next = root.queue[0]
+        root.queue = root.queue.slice(1)
+        Qt.callLater(root.run, next)        // after the process has fully wound down
+        return
+      }
       root.poll()
       // A start that dies during loading (out of memory, bad flag) leaves no
       // process behind; give it a moment, then drop the spinner state.
@@ -368,7 +403,50 @@ BarWidget {
         }
       }
 
-      // GPUs
+      // model: the downloaded ones (install.sh --model ID adds more)
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: (root.info.models || []).length > 0
+        Section { text: strings.t("model").toUpperCase() }
+        Repeater {
+          model: root.info.models || []
+          Item {
+            width: column.width
+            height: modelRow.implicitHeight
+            Row {
+              id: modelRow
+              spacing: Style.space(8)
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(7); height: width; radius: width / 2
+                color: modelData.id === root.modelId ? Commons.Color.accent : "transparent"
+                border.color: modelData.id === root.modelId ? Commons.Color.accent : Commons.Color.muted
+                border.width: 1
+              }
+              Label { text: modelData.name }
+              Dim {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !modelData.fits
+                text: strings.t("model.tooBig")
+              }
+            }
+            MouseArea {
+              anchors.fill: parent
+              enabled: root.pending === "" && !root.info.modelLocked && (root.info.models || []).length > 1
+              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: root.pickModel(modelData.id)
+            }
+          }
+        }
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          text: strings.t(root.info.modelLocked ? "model.locked" : "model.more")
+        }
+      }
+
+      // where it runs
       Column {
         width: parent.width
         spacing: Style.space(6)
@@ -376,15 +454,25 @@ BarWidget {
         ButtonGroup {
           value: root.mode
           enabled: root.pending === ""
-          options: [
-            { value: "both", label: strings.t("mode.both") },
-            { value: "amd", label: strings.t("mode.amd") },
-            { value: "nvidia", label: strings.t("mode.nvidia") }
-          ]
+          // The choices come from the machine: "all" only with two or more discrete GPUs,
+          // one per GPU, and "cpu" always.
+          options: (root.info.modes || []).map(function(m) {
+            return { value: m.id,
+                     label: m.id === "all" ? strings.t("mode.all") : m.id === "cpu" ? strings.t("mode.cpu") : m.name }
+          })
           onChanged: function(v) { root.pickMode(v) }
         }
+        // The picked model on the picked hardware: too big, or an iGPU that will hand it to the CPU.
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          visible: !!root.modeInfo && (!root.modeInfo.fits || !!root.modeInfo.cpuFallback)
+          color: root.modeInfo && !root.modeInfo.fits ? Commons.Color.urgent : Commons.Color.popups.text
+          opacity: 1
+          text: !root.modeInfo ? "" : strings.t(root.modeInfo.cpuFallback ? "mode.cpuFallback" : "mode.tooBig")
+        }
         Row {
-          visible: root.running && root.info.mode && root.mode !== root.info.mode
+          visible: root.needsRestart
           spacing: Style.space(8)
           Button {
             bordered: true
@@ -515,7 +603,8 @@ BarWidget {
         Dim {
           width: parent.width
           wrapMode: Text.Wrap
-          text: strings.t("energy.note").arg(root.extraWatts).arg(root.currency + Commons.I18n.formatNumber(root.unitPrice, 4))
+          text: strings.t(root.info.powerEstimated ? "energy.note.estimated" : "energy.note")
+                  .arg(root.extraWatts).arg(root.currency + Commons.I18n.formatNumber(root.unitPrice, 4))
         }
       }
     }

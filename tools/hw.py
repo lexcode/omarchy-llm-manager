@@ -1,0 +1,723 @@
+"""Hardware detection and launch planning for lexcode.llm-manager.
+
+Nothing here is specific to one PC. It looks at the CPU, RAM and GPUs of the
+machine it runs on, picks the best model in config/models.json that fits, and
+builds the llama-server command line for a run mode:
+
+  cpu     no GPU offload (the right choice on a laptop with only an iGPU)
+  gpuN    one GPU, N counted in sysfs card order
+  all     every discrete GPU (offered only when there are two or more)
+
+Overrides live in ~/ai/llm.env as KEY=VALUE lines (or in the environment):
+  LLM_MODEL         model id from config/models.json
+  LLM_CTX           context size in tokens
+  LLM_THREADS       CPU threads for generation
+  LLM_CPU_MOE       --n-cpu-moe for models that have a cpu_moe_curve
+  LLM_TENSOR_SPLIT  e.g. 52,48 when running on several GPUs (a model can carry tuned splits for
+                    known card pairs; otherwise the split follows VRAM)
+"""
+import json
+import os
+import re
+import subprocess
+from functools import lru_cache
+
+HOME = os.path.expanduser("~")
+AI = os.path.join(HOME, "ai")
+LLAMA_SERVER = os.path.join(AI, "llama.cpp", "llama-server")
+MODEL_DIR = os.path.join(AI, "models")
+MODEL_FILE = os.path.join(AI, "model")
+PENDING_FILE = os.path.join(AI, "model.pending")    # install.sh's pick while it downloads
+ENV_FILE = os.path.join(AI, "llm.env")
+VRAM_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")),
+                          "lexcode-llm-manager", "vram.json")
+CATALOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config", "models.json")
+PORT = 8888
+
+GIB = 1 << 30
+MIB = 1 << 20
+OS_RESERVE = 3 * GIB          # what the desktop and the OS keep for themselves
+VENDORS = {0x1002: "amd", 0x10DE: "nvidia", 0x8086: "intel"}
+VENDOR_WORDS = {"amd": ("amd", "radeon", "ati"),
+                "nvidia": ("nvidia", "geforce", "rtx", "gtx"),
+                "intel": ("intel",)}
+VENDOR_RE = {v: re.compile(r"\b(" + "|".join(ws) + r")\b") for v, ws in VENDOR_WORDS.items()}
+CTX_STEPS = (4096, 8192, 16384, 32768, 65536)
+
+
+# ---------- settings ---------------------------------------------------------
+
+def setting(key, default=None):
+    """Environment first, then ~/ai/llm.env."""
+    if os.environ.get(key):
+        return os.environ[key]
+    try:
+        with open(ENV_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, _, v = line.partition("=")
+                    if k.strip() == key and v.strip():
+                        return v.strip().strip("'\"")
+    except OSError:
+        pass
+    return default
+
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip(), 0)
+    except (OSError, ValueError):
+        return None
+
+
+# ---------- CPU and RAM ------------------------------------------------------
+
+def ram_bytes():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 8 * GIB
+
+
+def cpu_info():
+    name, pairs, phys = "", set(), "0"
+    threads = os.cpu_count() or 1
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                k, v = k.strip(), v.strip()
+                if k == "model name" and not name:
+                    name = v
+                elif k == "physical id":
+                    phys = v
+                elif k == "core id":
+                    pairs.add((phys, v))
+    except OSError:
+        pass
+    return {"name": name or "CPU", "threads": threads, "cores": len(pairs) or threads}
+
+
+# ---------- GPUs -------------------------------------------------------------
+
+def _lspci_name(slot):
+    try:
+        out = subprocess.run(["lspci", "-mm", "-s", slot], capture_output=True, text=True, timeout=3).stdout
+        fields = re.findall(r'"([^"]*)"', out)
+        return fields[2] if len(fields) >= 3 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def short_name(raw):
+    """'Navi 44 [Radeon RX 9060 XT]' -> 'RX 9060 XT'; 'NVIDIA GeForce RTX 3060' -> 'RTX 3060'."""
+    m = re.search(r"\[([^\]]+)\]", raw)
+    name = (m.group(1) if m else raw).split(" / ")[0]
+    name = re.sub(r"^(NVIDIA |AMD |Intel )?(GeForce |Radeon |Graphics )?", "", name).strip()
+    return name or raw
+
+
+def _num(text, kind):
+    try:
+        return kind(text)
+    except ValueError:            # "[N/A]", "[Not Supported]"
+        return None
+
+
+@lru_cache(maxsize=1)
+def _nvidia_smi():
+    """[{name, total, used, watts}] in nvidia-smi order, or []. Asked once per process: the
+    card list and the live readings come from the same call, so a status poll wakes the
+    driver once, not twice."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used,power.draw",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    rows = []
+    for line in r.stdout.strip().splitlines():
+        parts = [x.strip() for x in line.rsplit(",", 3)]
+        if len(parts) != 4:
+            continue
+        name, total, used, watts = parts
+        rows.append({"name": name, "total": _num(total, int), "used": _num(used, int), "watts": _num(watts, float)})
+    return rows
+
+
+# lspci names of AMD integrated graphics: APU codenames, and the "Radeon 780M"-style brands.
+AMD_APU = re.compile(r"\b(kaveri|kabini|mullins|carrizo|stoney|bristol|raven|picasso|dali|pollock|renoir|"
+                     r"cezanne|lucienne|barcelo|rembrandt|mendocino|van gogh|raphael|phoenix|hawk point|"
+                     r"strix|krackan|granite ridge)(?![a-z])|radeon \d{3,4}[ms]\b|radeon (vega )?graphics", re.I)
+
+
+def _pci_bus(slot):
+    """'0000:05:00.0' -> 5, or None."""
+    m = re.fullmatch(r"[0-9a-f]{4}:([0-9a-f]{2}):[0-9a-f]{2}\.[0-7]", slot, re.I)
+    return int(m.group(1), 16) if m else None
+
+
+def _render_minor(dev):
+    try:
+        return next(int(d[7:]) for d in os.listdir(f"{dev}/drm") if re.fullmatch(r"renderD\d+", d))
+    except (OSError, StopIteration):
+        return None
+
+
+def _kfd_apu_minors():
+    """Render minors of the GPUs the AMD compute driver gives no memory of their own
+    (local_mem_size 0), which is how it describes an APU."""
+    base = "/sys/class/kfd/kfd/topology/nodes"
+    out = set()
+    try:
+        nodes = os.listdir(base)
+    except OSError:
+        return out
+    for n in nodes:
+        try:
+            with open(f"{base}/{n}/properties") as f:
+                p = dict(line.split()[:2] for line in f if len(line.split()) >= 2)
+            if int(p.get("simd_count", 0)) > 0 and int(p.get("local_mem_size", -1)) == 0:
+                out.add(int(p["drm_render_minor"]))
+        except (OSError, ValueError, KeyError):
+            continue
+    return out
+
+
+def _amd_apu(dev, apus):
+    """amdgpu's own `apu` flag where the kernel has it, else the compute driver's view.
+    None when neither says."""
+    flag = read_int(f"{dev}/apu")
+    if flag is not None:
+        return flag == 1
+    minor = _render_minor(dev)
+    return True if minor is not None and minor in apus else None
+
+
+def is_integrated(vendor, raw_name, slot, vram_mib, apu=None):
+    """Whether a GPU shares system RAM rather than having its own memory.
+
+    Intel: its iGPU always sits on PCI bus 0; a discrete Arc card sits behind a PCIe port.
+    The name can't tell them apart: Core Ultra iGPUs are called "Intel Arc Graphics" too.
+    AMD: an APU's "VRAM" is a carve-out of RAM the BIOS sets, from 512 MiB up to 96 GiB
+    on Strix Halo, so its size proves nothing past a few GiB. `apu` is what the driver
+    says (True/False, None if it doesn't); without it, the codename, then a small
+    carve-out."""
+    if vendor == "nvidia":
+        return False
+    if vendor == "intel":
+        bus = _pci_bus(slot)
+        if bus is not None:
+            return bus == 0
+        return not re.search(r"\b[AB]\d{3}\b", raw_name)        # Arc A770, B580: discrete
+    if apu is not None:
+        return apu
+    return bool(AMD_APU.search(raw_name)) or vram_mib is None or vram_mib < 3072
+
+
+def gpus(probe=False):
+    """Every GPU the kernel exposes, in card order, from sysfs (fast, no llama.cpp needed).
+
+    A discrete card whose memory size sysfs doesn't give (NVIDIA without nvidia-smi, Intel Arc)
+    gets it from `llama-server --list-devices`. That takes a second or two, so the answer is
+    cached per PCI slot and asked again only for a card not seen before, or with probe=True.
+    Every caller (status, starts, Pi's config) so sees the same sizes."""
+    base = "/sys/class/drm"
+    try:
+        cards = sorted((c for c in os.listdir(base) if re.fullmatch(r"card\d+", c)), key=lambda c: int(c[4:]))
+    except OSError:
+        return []
+    nv_seen = 0
+    apus = None
+    out = []
+    for card in cards:
+        dev = f"{base}/{card}/device"
+        vendor = VENDORS.get(read_int(f"{dev}/vendor"))
+        if not vendor:
+            continue
+        slot = os.path.basename(os.path.realpath(dev))
+        raw = _lspci_name(slot)
+        name = short_name(raw)
+        vram = read_int(f"{dev}/mem_info_vram_total")
+        vram_mib = vram // MIB if vram else None
+        apu = None
+        if vendor == "nvidia":
+            smi = _nvidia_smi()
+            if nv_seen < len(smi):
+                name = short_name(smi[nv_seen]["name"])
+                vram_mib = smi[nv_seen]["total"] or vram_mib
+            nv_seen += 1
+        elif vendor == "amd":
+            apus = _kfd_apu_minors() if apus is None else apus
+            apu = _amd_apu(dev, apus)
+        integrated = is_integrated(vendor, raw, slot, vram_mib, apu)
+        gtt = read_int(f"{dev}/mem_info_gtt_total")
+        out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),
+                    "integrated": integrated, "vramTotalMiB": vram_mib, "card": card, "slot": slot,
+                    "gttMiB": gtt // MIB if gtt else None})
+    fill_unknown_vram(out, probe)
+    return out
+
+
+def _read_vram_cache():
+    try:
+        with open(VRAM_CACHE) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def fill_unknown_vram(gpu_list, probe=False):
+    """Memory sizes sysfs lacks: from the cache, or (new card, or probe) from Vulkan."""
+    missing = [g for g in gpu_list if g["vramTotalMiB"] is None and not g["integrated"]]
+    if not missing:
+        return
+    cache = _read_vram_cache()
+    if probe or any(g["slot"] not in cache for g in missing):
+        fill_vram(gpu_list, list_vulkan_devices())
+        # Also remembers a card Vulkan can't size (None), so the probe doesn't repeat every poll.
+        cache.update({g["slot"]: g["vramTotalMiB"] for g in missing})
+        try:
+            os.makedirs(os.path.dirname(VRAM_CACHE), exist_ok=True)
+            with open(VRAM_CACHE + ".tmp", "w") as f:
+                json.dump(cache, f)
+            os.replace(VRAM_CACHE + ".tmp", VRAM_CACHE)
+        except OSError:
+            pass
+    else:
+        for g in missing:
+            g["vramTotalMiB"] = cache[g["slot"]]
+
+
+def fill_vram(gpu_list, vdevs):
+    """Give discrete cards with an unknown memory size the size Vulkan reports for them."""
+    for gid, dev in map_vulkan(gpu_list, vdevs).items():
+        g = next(g for g in gpu_list if g["id"] == gid)
+        if g["vramTotalMiB"] is None and not g["integrated"]:
+            g["vramTotalMiB"] = next(d["mib"] for d in vdevs if d["dev"] == dev)
+
+
+def read_live(gpu_list):
+    """Fill in watts and memory use. Returns copies; the input is untouched."""
+    nv = _nvidia_smi() if any(g["vendor"] == "nvidia" for g in gpu_list) else []
+    out, nv_i = [], 0
+    for g in gpu_list:
+        g = dict(g, watts=None, vramUsedMiB=None)
+        dev = f"/sys/class/drm/{g['card']}/device"
+        if g["vendor"] == "nvidia":
+            if nv_i < len(nv):
+                row = nv[nv_i]
+                g["watts"], g["vramUsedMiB"] = row["watts"], row["used"]
+                g["vramTotalMiB"] = row["total"] or g["vramTotalMiB"]
+            nv_i += 1
+        else:
+            hw = f"{dev}/hwmon"
+            for h in os.listdir(hw) if os.path.isdir(hw) else []:
+                uw = read_int(f"{hw}/{h}/power1_average") or read_int(f"{hw}/{h}/power1_input")
+                if uw is not None:
+                    g["watts"] = uw / 1e6
+            # An iGPU keeps the model in shared memory (GTT), not in its small carve-out.
+            kind = "gtt" if g["integrated"] else "vram"
+            used, total = read_int(f"{dev}/mem_info_{kind}_used"), read_int(f"{dev}/mem_info_{kind}_total")
+            g["vramUsedMiB"] = used // MIB if used is not None else None
+            g["vramTotalMiB"] = total // MIB if total else g["vramTotalMiB"]
+        out.append(g)
+    return out
+
+
+def parse_vulkan_devices(text):
+    """Lines of `llama-server --list-devices`: '  Vulkan0: AMD Radeon ... (16304 MiB, 15700 MiB free)'."""
+    devs = []
+    for m in re.finditer(r"^\s*(Vulkan\d+):\s*(.+?)\s*\((\d+)\s*MiB", text, re.M):
+        devs.append({"dev": m.group(1), "name": m.group(2), "mib": int(m.group(3))})
+    return devs
+
+
+def map_vulkan(gpu_list, vdevs):
+    """{gpu id: 'VulkanN'}. Matches by vendor name, nearest memory size on ties; discrete cards first."""
+    free, out = list(vdevs), {}
+    for g in sorted(gpu_list, key=lambda g: g["integrated"]):
+        cands = [d for d in free if VENDOR_RE[g["vendor"]].search(d["name"].lower())]
+        if not cands:
+            continue
+        want = g.get("vramTotalMiB") or 0
+        d = min(cands, key=lambda d: abs(d["mib"] - want))
+        out[g["id"]] = d["dev"]
+        free.remove(d)
+    return out
+
+
+@lru_cache(maxsize=1)
+def _list_devices_text():
+    try:
+        r = subprocess.run([LLAMA_SERVER, "--list-devices"], capture_output=True, text=True, timeout=20)
+        return r.stdout + r.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def list_vulkan_devices():
+    """What the installed llama-server sees (asked once per process); [] if it isn't installed."""
+    return parse_vulkan_devices(_list_devices_text())
+
+
+def vulkan_map_or_card_order(gpu_list, vdevs):
+    """map_vulkan, with card order for any GPU it couldn't match."""
+    found = map_vulkan(gpu_list, vdevs)
+    for g in gpu_list:
+        found.setdefault(g["id"], f"Vulkan{g['index']}")
+    return found
+
+
+def vulkan_map(gpu_list):
+    """Ask the installed llama-server which VulkanN is which card. Falls back to card order."""
+    return vulkan_map_or_card_order(gpu_list, list_vulkan_devices())
+
+
+# ---------- modes ------------------------------------------------------------
+
+def discrete(gpu_list):
+    return [g for g in gpu_list if not g["integrated"]]
+
+
+def modes(gpu_list):
+    out = []
+    if len(discrete(gpu_list)) >= 2:
+        out.append({"id": "all", "name": "All GPUs"})
+    for g in sorted(gpu_list, key=lambda g: g["integrated"]):
+        out.append({"id": g["id"], "name": g["name"], "integrated": g["integrated"]})
+    out.append({"id": "cpu", "name": "CPU"})
+    return out
+
+
+def default_mode(gpu_list):
+    d = discrete(gpu_list)
+    return "all" if len(d) >= 2 else d[0]["id"] if d else "cpu"
+
+
+# gpuN follows the kernel's card order, which can change between boots on a machine with
+# two GPUs. What is saved names the card by its PCI slot instead ("pci:0000:03:00.0").
+
+def mode_key(mode, gpu_list):
+    """The form of `mode` to save: a GPU by its PCI slot, anything else as it is."""
+    g = next((g for g in gpu_list if g["id"] == mode), None)
+    return f"pci:{g['slot']}" if g and g.get("slot") else mode
+
+
+def slot_map(vmap, gpu_list):
+    """{gpu id: VulkanN} -> {PCI slot: VulkanN}, for saving."""
+    by_id = {g["id"]: g.get("slot") or g["id"] for g in gpu_list}
+    return {by_id[k]: v for k, v in vmap.items() if k in by_id}
+
+
+def id_map(saved, gpu_list):
+    """A saved {PCI slot: VulkanN} -> {gpu id: VulkanN} for this boot's card order."""
+    return {g["id"]: saved[g.get("slot") or g["id"]] for g in gpu_list if (g.get("slot") or g["id"]) in saved}
+
+
+def resolve_mode(word, gpu_list):
+    """A mode id for `word`: one of modes(), a saved 'pci:SLOT', or a word a past version saved
+    ('both', 'amd', 'nvidia'). None when it means nothing on this machine."""
+    ids = {m["id"] for m in modes(gpu_list)}
+    if word in ids:
+        return word
+    if word and word.startswith("pci:"):
+        return next((g["id"] for g in gpu_list if g.get("slot") == word[4:]), None)
+    if word == "both":
+        return "all" if "all" in ids else default_mode(gpu_list)
+    # Old 'amd' / 'nvidia' meant the graphics card, so prefer a discrete GPU over an APU.
+    for g in sorted(gpu_list, key=lambda g: g["integrated"]):
+        if word == g["vendor"]:
+            return g["id"]
+    return None
+
+
+def normalize_mode(saved, gpu_list):
+    """Accept anything a past version or the user saved; fall back to the machine's default."""
+    return resolve_mode(saved, gpu_list) or default_mode(gpu_list)
+
+
+def selected(mode, gpu_list):
+    if mode == "cpu":
+        return []
+    if mode == "all":
+        return discrete(gpu_list)
+    return [g for g in gpu_list if g["id"] == mode]
+
+
+# ---------- models -----------------------------------------------------------
+
+def catalog():
+    with open(CATALOG) as f:
+        return json.load(f)["models"]
+
+
+def weights(entry):
+    return sum(f["size"] for f in entry["files"])
+
+
+def capacity(gpu_list, ram, mode=None):
+    """Bytes of model this machine can hold: spare RAM plus the VRAM of the discrete GPUs in
+    `mode` (None = every discrete GPU, the most the machine can do). An iGPU adds nothing:
+    its memory is the same RAM."""
+    gl = discrete(gpu_list) if mode is None else [g for g in selected(mode, gpu_list) if not g["integrated"]]
+    return max(0, ram - OS_RESERVE) + sum((g["vramTotalMiB"] or 0) * MIB for g in gl)
+
+
+def fits(entry, gpu_list, ram, mode=None):
+    return weights(entry) * 1.1 + GIB <= capacity(gpu_list, ram, mode)
+
+
+def igpu_gtt(sel):
+    """Shared memory (GTT) bytes when every GPU of `sel` is integrated, else 0."""
+    if not sel or not all(g["integrated"] for g in sel):
+        return 0
+    return sum(g.get("gttMiB") or 0 for g in sel) * MIB
+
+
+def igpu_room(entry, sel):
+    """What an iGPU's GTT leaves for the context once `entry`'s weights are in, or None when
+    `sel` isn't an iGPU run (or its GTT is unknown)."""
+    gtt = igpu_gtt(sel)
+    return gtt - weights(entry) * 1.15 if gtt else None
+
+
+def igpu_too_small(entry, sel):
+    """An iGPU holds the model and its context in shared memory (GTT), which is much smaller
+    than RAM. Past that limit the GPU queue dies ("Not enough memory for command submission").
+    Returns GTT bytes when `entry` with the smallest context won't fit in the iGPU(s) of `sel`,
+    else 0."""
+    room = igpu_room(entry, sel)
+    smallest = CTX_STEPS[0] * entry["kv_kib_per_token"] * 1024
+    return igpu_gtt(sel) if room is not None and room < smallest else 0
+
+
+def mode_fit(entry, mode, gpu_list, ram):
+    """(fits, note) for running `entry` in `mode`; the note says what will happen instead."""
+    gtt = igpu_too_small(entry, selected(mode, gpu_list))
+    if gtt:
+        return fits(entry, gpu_list, ram, "cpu"), \
+            f"{entry['name']} is too big for the iGPU's shared memory ({gtt / GIB:.1f} GiB); using the CPU."
+    if not fits(entry, gpu_list, ram, mode):
+        return False, f"{entry['name']} needs more memory than this leaves free; it may fail to load or swap."
+    return True, ""
+
+
+def suggested_model(gpu_list, ram):
+    """The best catalog entry that fits this machine, else the smallest."""
+    models = catalog()
+    return next((m for m in models if fits(m, gpu_list, ram)), min(models, key=weights))
+
+
+def find_model(model_id):
+    return next((m for m in catalog() if m["id"] == model_id), None)
+
+
+def pick_model(gpu_list, ram, wanted=None):
+    """(entry, fits). `wanted` is a model id; otherwise the best entry that fits, else the smallest."""
+    entry = (find_model(wanted) if wanted else None) or suggested_model(gpu_list, ram)
+    return entry, fits(entry, gpu_list, ram)
+
+
+def downloaded(entry):
+    """True when every file of `entry` is in ~/ai/models at its full size."""
+    for f in entry["files"]:
+        try:
+            if os.path.getsize(os.path.join(MODEL_DIR, os.path.basename(f["path"]))) != f["size"]:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def install_choice(gpu_list, ram):
+    """What install.sh offers by default: the model already installed (so re-running the
+    installer never swaps it behind your back), else a model already downloaded, else the
+    suggestion for this machine. A pick whose download was cut off comes first, so a re-run
+    finishes it."""
+    pending = find_model(_read_id(PENDING_FILE) or "")
+    if pending and not downloaded(pending):
+        return pending                      # an interrupted download: finish it
+    current = find_model(chosen_model_id() or "")
+    if current and downloaded(current):
+        return current
+    # An install from before ~/ai/model existed: keep what is on disk, as a start would.
+    return downloaded_choice(gpu_list, ram) or suggested_model(gpu_list, ram)
+
+
+def downloaded_choice(gpu_list, ram):
+    """The best downloaded model that fits, else the smallest downloaded one, else None."""
+    have = [m for m in catalog() if downloaded(m)]
+    return next((m for m in have if fits(m, gpu_list, ram)), min(have, key=weights, default=None))
+
+
+def chosen_model_id():
+    wanted = setting("LLM_MODEL")
+    if wanted:
+        return wanted
+    return _read_id(MODEL_FILE)
+
+
+def _read_id(path):
+    try:
+        with open(path) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def current_model(gpu_list, ram):
+    """(entry, fits) for the model the server will run: LLM_MODEL or ~/ai/model when it names a
+    catalog entry; otherwise a downloaded model (the best that fits, else the smallest), else
+    the suggestion."""
+    entry = find_model(chosen_model_id() or "") or downloaded_choice(gpu_list, ram)
+    return pick_model(gpu_list, ram, entry and entry["id"])
+
+
+class ModelMissing(Exception):
+    """The model a start would run isn't downloaded."""
+
+
+def set_model(model_id):
+    with open(MODEL_FILE + ".tmp", "w") as f:
+        f.write(model_id + "\n")
+    os.replace(MODEL_FILE + ".tmp", MODEL_FILE)
+
+
+def alias(entry):
+    """The model name clients send (Pi, claude-local); kept stable across versions."""
+    return entry.get("alias", entry["id"])
+
+
+# ---------- command line -----------------------------------------------------
+
+def interp(curve, x):
+    pts = sorted(curve)
+    if x <= pts[0][0]:
+        (x0, y0), (x1, y1) = pts[0], pts[1]
+        return y0 + (x0 - x) * (y0 - y1) / (x1 - x0)      # smaller card: more layers on the CPU
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+    return pts[-1][1]
+
+
+def context_size(entry, headroom):
+    want = setting("LLM_CTX")
+    if want and want.isdigit():
+        return int(want)
+    budget = max(0, headroom) * 0.6
+    fit = [c for c in CTX_STEPS if c <= entry.get("max_ctx", CTX_STEPS[-1]) and c * entry["kv_kib_per_token"] * 1024 <= budget]
+    return fit[-1] if fit else CTX_STEPS[0]
+
+
+def build_command(mode, extra=()):
+    """The full llama-server argv for `mode` on this machine. Returns (argv, info)."""
+    gl = gpus(probe=True)
+    ram = ram_bytes()
+    requested = mode = normalize_mode(mode, gl)
+    entry, _ = current_model(gl, ram)
+    if not downloaded(entry):
+        raise ModelMissing(f"{entry['name']} isn't downloaded. Get it with: install.sh --model {entry['id']}")
+    ok, note = mode_fit(entry, mode, gl, ram)
+    wanted = chosen_model_id()
+    if wanted and wanted != entry["id"]:
+        note = f"model '{wanted}' isn't in the catalog; using {entry['name']}. " + note
+    if igpu_too_small(entry, selected(mode, gl)):
+        mode = "cpu"                        # for this start only: the choice stays `requested`
+    sel = selected(mode, gl)
+    vmap = vulkan_map(gl) if sel else {}
+
+    first = next(f for f in entry["files"] if not f.get("mmproj"))
+    argv = [LLAMA_SERVER, "-m", os.path.join(MODEL_DIR, os.path.basename(first["path"]))]
+    for f in entry["files"]:
+        if f.get("mmproj"):
+            argv += ["--mmproj", os.path.join(MODEL_DIR, os.path.basename(f["path"]))]
+
+    if not sel:
+        argv += ["--device", "none"]
+    else:
+        argv += ["--device", ",".join(vmap[g["id"]] for g in sel)]
+        real = [g for g in sel if not g["integrated"]]
+        if len(sel) > 1:
+            argv += ["--tensor-split", tensor_split(entry, sel)]
+        if real and entry.get("cpu_moe_curve"):
+            vram_gib = sum((g["vramTotalMiB"] or 0) for g in real) / 1024
+            n = setting("LLM_CPU_MOE") or str(max(0, min(entry["layers"], round(interp(entry["cpu_moe_curve"], vram_gib)))))
+            if n != "0":            # 0 is llama.cpp's default: leave the flag out
+                argv += ["--n-cpu-moe", n]
+    if setting("LLM_THREADS"):      # llama.cpp already defaults to the physical core count
+        argv += ["-t", setting("LLM_THREADS")]
+
+    headroom = capacity(gl, ram, mode) - weights(entry)
+    room = igpu_room(entry, sel)
+    if room is not None:                    # on an iGPU the context must fit in GTT too
+        headroom = min(headroom, room)
+    ctx = context_size(entry, headroom)
+    s = entry["sampling"]
+    argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
+             "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),
+             "--alias", alias(entry), "--host", "127.0.0.1", "--port", str(PORT)] + entry["args"] + list(extra)
+    return argv, {"mode": mode, "requested": requested, "requestedKey": mode_key(requested, gl),
+                  "vulkanBySlot": slot_map(vmap, gl), "model": entry["id"], "modelName": entry["name"], "fits": ok,
+                  "ctx": ctx, "vulkan": vmap, "note": note}
+
+
+def tensor_split(entry, sel):
+    """LLM_TENSOR_SPLIT, else a split the model's catalog entry tuned for exactly these cards
+    (e.g. 52,48 for an RX 9060 XT + RTX 3060), else one proportional to VRAM."""
+    names = "+".join(g["name"] for g in sel)
+    return (setting("LLM_TENSOR_SPLIT") or entry.get("tensor_split", {}).get(names)
+            or ",".join(str(g["vramTotalMiB"] or 1) for g in sel))
+
+
+# ---------- other tools ------------------------------------------------------
+
+def pi_provider(entry, ctx):
+    """The Pi agent provider for the local server, described from the installed model."""
+    vision = any(f.get("mmproj") for f in entry["files"])
+    return {"providers": {"llama-cpp": {
+        "api": "openai-completions",
+        "apiKey": "local",
+        "baseUrl": f"http://127.0.0.1:{PORT}/v1",
+        "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+        "models": [{"id": alias(entry), "name": entry["name"], "contextWindow": ctx, "maxTokens": 8192,
+                    "input": ["text", "image"] if vision else ["text"], "reasoning": True}]}}}
+
+
+# ---------- report -----------------------------------------------------------
+
+def modes_for(entry, gpu_list, ram):
+    """modes() with whether `entry` fits each one, and what happens if it doesn't."""
+    out = []
+    for m in modes(gpu_list):
+        ok, note = mode_fit(entry, m["id"], gpu_list, ram)
+        out.append(dict(m, fits=ok, note=note, cpuFallback=bool(igpu_too_small(entry, selected(m["id"], gpu_list)))))
+    return out
+
+
+def report(probe=True):
+    gl = gpus(probe=probe)
+    ram = ram_bytes()
+    entry, ok = current_model(gl, ram)
+    best = suggested_model(gl, ram)
+    return {
+        "cpu": cpu_info(),
+        "ramGiB": round(ram / GIB, 1),
+        "gpus": gl,
+        "modes": modes_for(entry, gl, ram),
+        "defaultMode": default_mode(gl),
+        "capacityGiB": round(capacity(gl, ram) / GIB, 1),
+        "model": {"id": entry["id"], "name": entry["name"], "fits": ok, "weightsGiB": round(weights(entry) / GIB, 1)},
+        "suggested": best["id"],
+        "catalog": [{"id": m["id"], "name": m["name"], "weightsGiB": round(weights(m) / GIB, 1),
+                     "fits": fits(m, gl, ram), "downloaded": downloaded(m),
+                     "suggested": m["id"] == best["id"], "current": m["id"] == entry["id"]}
+                    for m in catalog()],
+    }

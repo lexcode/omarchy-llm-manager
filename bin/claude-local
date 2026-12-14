@@ -1,11 +1,16 @@
 #!/bin/sh
-# Claude Code on the local Qwen4 server (~/ai/run-qwen4.sh). Plain `claude` is unaffected.
+# Claude Code on the local model server (~/ai/run-llm.sh). Plain `claude` is unaffected.
 # If the server uses --api-key, set CLAUDE_LOCAL_KEY to it.
 URL=http://127.0.0.1:8888
-curl -sf "$URL/health" >/dev/null || { echo "Local model isn't ready. Start it with: ~/ai/run-qwen4.sh" >&2; exit 1; }
+curl -sf "$URL/health" >/dev/null || { echo "Local model isn't ready. Start it with the LLM Manager widget or: ~/ai/run-llm.sh" >&2; exit 1; }
+# The context the server was actually started with (it depends on this machine's memory),
+# and the name it serves the model under (its --alias: qwen4 for Qwen4, else the catalog id).
+CTX=$(curl -sf "$URL/props" | python3 -c 'import sys,json; print(json.load(sys.stdin)["default_generation_settings"]["n_ctx"])' 2>/dev/null)
+MODEL=$(curl -sf "$URL/v1/models" | python3 -c 'import sys,json; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null)
+MODEL=${MODEL:-local}
 exec env ANTHROPIC_BASE_URL="$URL" \
   ANTHROPIC_AUTH_TOKEN="${CLAUDE_LOCAL_KEY:-local}" ANTHROPIC_API_KEY= \
-  ANTHROPIC_MODEL=qwen4 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
+  ANTHROPIC_MODEL="$MODEL" ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL" \
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
-  CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_LOCAL_CTX:-65536}" CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192 \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_LOCAL_CTX:-${CTX:-32768}}" CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192 \
   claude --bare --strict-mcp-config --effort high "$@"
