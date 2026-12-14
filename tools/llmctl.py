@@ -7,6 +7,7 @@
   llmctl.py stop                                 SIGTERM llama-server, SIGKILL after 15 s
   llmctl.py mode MODE                            remember the choice for next start
   llmctl.py model ID                             switch to another downloaded model (next start)
+  llmctl.py ctx TOKENS|auto                      the context the next start uses (the card's slider)
   llmctl.py hw                                   what this machine has and which model fits
   llmctl.py models                               the catalog: what fits, what's downloaded, the suggestion
   llmctl.py modes [--model ID]                   where it can run, and whether the model fits there
@@ -88,6 +89,35 @@ def mode_from_args(args, gpu_list, vulkan):
     if None in found:
         return hw.default_mode(gpu_list)
     return "all" if len(found) > 1 else found[0]
+
+
+def ctx_from_args(args):
+    """Context size (-c) a running llama-server was started with, or None."""
+    v = args[args.index("-c") + 1] if "-c" in args[:-1] else None
+    return int(v) if v and v.isdigit() else None
+
+
+def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
+    """What the card's context slider needs. The limit follows the memory that is free right now
+    while the server runs (and is remembered for the next time it is off)."""
+    key = f"{entry['id']}|{mode}"
+    chosen, locked = hw.chosen_ctx()
+    sel = hw.selected(mode, gpu_list)
+    if running_ctx:
+        avail, estimate = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx), False
+    elif key in st.get("ctxBytes", {}):
+        avail, estimate = st["ctxBytes"][key], True
+    else:
+        avail, estimate = hw.estimate_ctx_budget(entry, gpu_list, ram, mode), True
+    value = running_ctx if running_ctx and not chosen else hw.default_ctx(entry, gpu_list, ram, mode)
+    if estimate and not chosen:
+        avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
+    return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
+            "value": value,
+            "running": running_ctx, "memoryBound": hw.ctx_limit(entry, avail) < hw.ctx_steps(entry)[-1],
+            "kibPerToken": entry["kv_kib_per_token"],
+            "availMiB": int(avail // hw.MIB), "estimate": estimate, "key": key,
+            "measured": None if estimate else int(avail)}
 
 
 def model_from_args(args):
@@ -292,6 +322,11 @@ def status(extra_watts, light):
         for g in gpus:
             g["inUse"] = g["id"] in inuse
         out["gpus"] = gpus
+        st0 = read_state()
+        ctx_mode = hw.normalize_mode(st0["mode"], gpu_list)
+        if pid:
+            ctx_mode = out["mode"]
+        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if pid else None, st0)
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()
@@ -315,6 +350,9 @@ def status(extra_watts, light):
             meter(st, pid, out.get("watts"))
         if learned:
             save_vulkan(st, hw.slot_map(learned, gpu_list))
+        c = out.get("context")
+        if c and c["measured"] and out.get("health") == "ready":      # remember what fits, for when it is off
+            st.setdefault("ctxBytes", {})[c["key"]] = c["measured"]
         out["preferredMode"] = hw.normalize_mode(st["mode"], gpu_list)
         out["energy"] = totals(st)
     if light and not learned:
@@ -571,6 +609,23 @@ def set_model(model_id):
     return 0
 
 
+def set_ctx(value):
+    """`ctx 65536` saves the slider's pick for the next start; `ctx auto` goes back to automatic."""
+    if hw.setting("LLM_CTX"):
+        print(f"LLM_CTX is set (environment or {hw.ENV_FILE}); remove it to choose the context here.", file=sys.stderr)
+        return 1
+    if value == "auto":
+        hw.set_ctx(None)
+    elif value.isdigit() and int(value) >= 1024:
+        entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
+        hw.set_ctx(min(int(value), hw.ctx_steps(entry)[-1]))
+    else:
+        print("ctx takes a number of tokens or 'auto'", file=sys.stderr)
+        return 2
+    sync_pi_unless_running()
+    return 0
+
+
 def stop():
     pid, _ = find_server()
     if not pid:
@@ -628,6 +683,8 @@ def main(argv):
         sync_pi_unless_running()            # the context can depend on where it runs
     elif cmd == "model" and len(argv) > 2:
         return set_model(argv[2])
+    elif cmd == "ctx" and len(argv) > 2:
+        return set_ctx(argv[2])
     elif cmd == "hw":
         print(json.dumps(hw.report(), indent=2))
     elif cmd == "models":
