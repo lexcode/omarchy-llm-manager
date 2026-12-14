@@ -203,6 +203,22 @@ class ModelSwitch(unittest.TestCase):
         self.assertIn("LLM_MODEL=qwen3-8b", "".join(c.args[0] for c in err.write.call_args_list))
 
 
+class CtxCommand(unittest.TestCase):
+    def saved(self, value):
+        with mock.patch.object(hw, "setting", return_value=None), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
+             mock.patch.object(hw, "set_ctx") as save, \
+             mock.patch.object(llmctl, "sync_pi_unless_running"):
+            self.assertEqual(llmctl.set_ctx(value), 0)
+        return save.call_args.args[0]
+
+    def test_a_value_between_steps_rounds_down_to_a_step(self):
+        self.assertEqual(self.saved("5000"), 4096)
+        self.assertEqual(self.saved("30000"), 24576)
+        self.assertEqual(self.saved("65536"), 65536)
+
+
 class PiWhileRunning(unittest.TestCase):
     def switch(self, pid, *argv):
         with mock.patch.object(llmctl, "find_server", return_value=(pid, [])), \

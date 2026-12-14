@@ -630,7 +630,8 @@ def set_ctx(value):
         hw.set_ctx(None)
     elif value.isdigit() and int(value) >= 1024:
         entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
-        hw.set_ctx(min(int(value), hw.ctx_steps(entry)[-1]))
+        steps = hw.ctx_steps(entry)         # the slider only has steps: round down to one
+        hw.set_ctx(max([c for c in steps if c <= int(value)] or [steps[0]]))
     else:
         print("ctx takes a number of tokens or 'auto'", file=sys.stderr)
         return 2
