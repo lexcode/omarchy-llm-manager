@@ -103,14 +103,16 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
     key = f"{entry['id']}|{mode}"
     chosen, locked = hw.chosen_ctx()
     sel = hw.selected(mode, gpu_list)
+    remembered = key in st.get("ctxBytes", {})
     if running_ctx:
         avail, estimate = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx), False
-    elif key in st.get("ctxBytes", {}):
+    elif remembered:
         avail, estimate = st["ctxBytes"][key], True
     else:
         avail, estimate = hw.estimate_ctx_budget(entry, gpu_list, ram, mode), True
-    value = running_ctx if running_ctx and not chosen else hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
-    if estimate and not chosen:
+    # What a (re)start would use; while running, a difference from `running` offers the restart.
+    value = hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
+    if estimate and not remembered and not chosen:
         avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
     return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
             "value": value,
@@ -324,11 +326,13 @@ def status(extra_watts, light):
         out["gpus"] = gpus
         st0 = read_state()
         ctx_mode = hw.normalize_mode(st0["mode"], gpu_list)
-        if pid:
+        # Only a server running the chosen model says anything about that model's context.
+        same = bool(pid) and out["runningModel"] == entry["id"]
+        if same:
             ctx_mode = out["mode"]
         elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
             ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
-        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if pid else None, st0)
+        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0)
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()

@@ -122,7 +122,8 @@ class Parsing(unittest.TestCase):
 class VramCache(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.patch = mock.patch.object(hw, "VRAM_CACHE", os.path.join(self.dir.name, "vram.json"))
+        self.patch = mock.patch.multiple(hw, VRAM_CACHE=os.path.join(self.dir.name, "vram.json"),
+                                         LLAMA_SERVER=sys.executable)    # any executable: installed
         self.patch.start()
 
     def tearDown(self):
@@ -141,6 +142,13 @@ class VramCache(unittest.TestCase):
             hw.fill_unknown_vram(again)              # e.g. the widget's status: from the cache
         self.assertEqual((first[0]["vramTotalMiB"], again[0]["vramTotalMiB"]), (16288, 16288))
         self.assertEqual(ask.call_count, 1)
+
+    def test_nothing_is_remembered_before_llama_server_is_installed(self):
+        with mock.patch.object(hw, "LLAMA_SERVER", os.path.join(self.dir.name, "missing")), \
+                mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
+            for _ in range(2):
+                hw.fill_unknown_vram(self.arc())
+        self.assertEqual(ask.call_count, 2)
 
     def test_a_card_vulkan_cannot_size_is_not_asked_every_poll(self):
         with mock.patch.object(hw.os, "access", return_value=True), \
@@ -387,6 +395,15 @@ class ContextSlider(unittest.TestCase):
         with mock.patch.object(hw, "chosen_ctx", return_value=(1048576, True)):     # LLM_CTX is never capped
             self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", {key: 2 * hw.GIB}),
                              hw.ctx_steps(self.ENTRY)[-1])
+
+    def test_automatic_size_obeys_a_measured_budget(self):
+        key = f"{self.ENTRY['id']}|all"
+        measured = {key: hw.kv_bytes(self.ENTRY, 8192)}
+        with mock.patch.object(hw, "chosen_ctx", return_value=(None, False)):
+            self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all"), 65536)
+            self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", measured), 8192)
+            argv, _ = build(DESKTOP, 31, "all")
+            self.assertEqual(arg(argv, "-c"), "65536")      # an estimate alone doesn't shrink a first start
 
     def test_stopped_estimate_is_gpu_aware(self):
         gpu_run = hw.estimate_ctx_budget(self.ENTRY, DESKTOP, 31 * hw.GIB, "all")

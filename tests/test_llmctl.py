@@ -192,6 +192,70 @@ class Status(unittest.TestCase):
         self.assertEqual(llmctl.saved_vulkan(llmctl.read_state(), DESKTOP), {})
 
 
+class ContextCard(unittest.TestCase):
+    """What `status` tells the slider, with nothing picked."""
+    ENTRY = hw.find_model("qwen4-35b-a3b")
+    KEY = "qwen4-35b-a3b|all"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.multiple(llmctl, STATE_DIR=self.dir.name,
+                                         STATE=os.path.join(self.dir.name, "energy.json"))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def status(self, model=None, ctx=65536, selected=None, free=4000):
+        """`status` with `model` running at `ctx` (None: server off) and `selected` chosen."""
+        server = (None, [])
+        if model:
+            path = hw.find_model(model)["files"][0]["path"]
+            server = (42, ["llama-server", "-m", "/x/" + os.path.basename(path), "-c", str(ctx)])
+        entry = hw.find_model(selected) if selected else self.ENTRY
+        live = [dict(g, watts=None, vramUsedMiB=g["vramTotalMiB"] - free) for g in DESKTOP]
+        with mock.patch.object(llmctl, "find_server", return_value=server), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "vulkan_map", return_value={"gpu0": "Vulkan0", "gpu1": "Vulkan1"}), \
+             mock.patch.object(hw, "read_live", return_value=live), \
+             mock.patch.object(hw, "current_model", return_value=(entry, "")), \
+             mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
+             mock.patch.object(hw, "ram_available", return_value=16 * hw.GIB), \
+             mock.patch.object(hw, "chosen_ctx", return_value=(None, False)), \
+             mock.patch.object(llmctl, "mode_from_args", return_value="all"), \
+             mock.patch.object(llmctl, "started_at", return_value=0), \
+             mock.patch.object(llmctl, "health", return_value="ready"), \
+             mock.patch.object(llmctl, "idle_seconds", return_value=0), \
+             mock.patch.object(llmctl, "last_speed", return_value=None), \
+             mock.patch("builtins.print") as out:
+            llmctl.status(0, False)
+        return json.loads(out.call_args.args[0])["context"]
+
+    def remember(self, tokens):
+        llmctl.with_state(lambda st: st.update(mode="all", ctxBytes={self.KEY: hw.kv_bytes(self.ENTRY, tokens)}))
+
+    def test_another_models_server_is_not_measured_for_the_chosen_one(self):
+        ctx = self.status("qwen4-35b-a3b", selected="qwen3-8b")
+        self.assertEqual((ctx["running"], ctx["measured"]), (None, None))
+        self.assertFalse([k for k in llmctl.read_state().get("ctxBytes", {}) if k.startswith("qwen3-8b|")])
+
+    def test_automatic_while_running_shows_what_a_restart_would_use(self):
+        self.remember(131072)
+        ctx = self.status("qwen4-35b-a3b", ctx=8192)         # e.g. started with a pick since removed
+        self.assertEqual((ctx["running"], ctx["value"]), (8192, 65536))
+
+    def test_an_automatic_start_does_not_ask_for_a_restart(self):
+        for free in (4000, 0, 4000):                         # other programs come and go
+            ctx = self.status("qwen4-35b-a3b", ctx=65536, free=free)
+            self.assertEqual(ctx["value"], ctx["running"])
+
+    def test_off_with_a_small_measured_budget_stays_inside_it(self):
+        self.remember(8192)
+        ctx = self.status()
+        self.assertEqual((ctx["value"], ctx["limit"]), (8192, 8192))
+
+
 class ModelSwitch(unittest.TestCase):
     def test_refused_while_llm_model_picks_the_model(self):
         with mock.patch.object(hw, "downloaded", return_value=True), \

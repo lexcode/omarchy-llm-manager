@@ -636,14 +636,18 @@ def set_ctx(tokens):
     os.replace(CTX_FILE + ".tmp", CTX_FILE)
 
 
-def context_size(entry, headroom, cap=None):
-    """`cap` (tokens) limits the slider's pick; LLM_CTX is the user's word and is never capped."""
+def context_size(entry, headroom, cap=None, measured=False):
+    """`cap` (tokens) limits the slider's pick, and the automatic size too when it was `measured`
+    (an estimate is too rough to shrink that); LLM_CTX is the user's word and is never capped."""
     want, locked = chosen_ctx()
     if want:
         want = min(want, ctx_steps(entry)[-1])
         return want if locked or cap is None else min(want, max(cap, ctx_steps(entry)[0]))
     budget = max(0, headroom) * 0.6
-    fit = [c for c in CTX_STEPS if c <= entry.get("max_ctx", CTX_STEPS[-1]) and c * entry["kv_kib_per_token"] * 1024 <= budget]
+    top = entry.get("max_ctx", CTX_STEPS[-1])
+    if measured and cap is not None:
+        top = min(top, cap)
+    fit = [c for c in CTX_STEPS if c <= top and c * entry["kv_kib_per_token"] * 1024 <= budget]
     return fit[-1] if fit else CTX_STEPS[0]
 
 
@@ -703,16 +707,17 @@ def ram_available():
 def default_ctx(entry, gpu_list, ram, mode, measured=None):
     """The context a start would use for `mode` on this machine (the slider's pick, else automatic).
     A pick made for another model or mode is held to what fits here: `measured` (bytes per
-    "model|mode", from earlier runs) or else the estimate."""
+    "model|mode", from earlier runs) or else the estimate. The automatic size obeys `measured` too."""
     sel = selected(mode, gpu_list)
     headroom = capacity(gpu_list, ram, mode) - weights(entry)
     room = igpu_room(entry, sel)
     if room is not None:
         headroom = min(headroom, room)
     avail = (measured or {}).get(f"{entry['id']}|{mode}")
-    if avail is None:
+    known = avail is not None
+    if not known:
         avail = estimate_ctx_budget(entry, gpu_list, ram, mode)
-    return context_size(entry, headroom, ctx_limit(entry, avail))
+    return context_size(entry, headroom, ctx_limit(entry, avail), known)
 
 
 def build_command(mode, extra=(), measured=None):
