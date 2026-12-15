@@ -72,7 +72,8 @@ BarWidget {
   }
   readonly property bool needsRestart: running && (!modeMatches
     || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel)
-    || (!!ctxInfo && !!ctxInfo.running && ctxValue !== ctxInfo.running))
+    || (!!ctxInfo && !!ctxInfo.running && ctxValue !== ctxInfo.running
+        && (chosenCtx > 0 || ctxInfo.changedSinceStart)))
   readonly property string phase: {
     if (pending === "stop") return "stopping"
     if (!running) return pending === "start" ? "starting" : "off"

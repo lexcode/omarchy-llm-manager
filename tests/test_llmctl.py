@@ -202,21 +202,26 @@ class ContextCard(unittest.TestCase):
         self.patch = mock.patch.multiple(llmctl, STATE_DIR=self.dir.name,
                                          STATE=os.path.join(self.dir.name, "energy.json"))
         self.patch.start()
+        self.files = mock.patch.multiple(hw, CTX_FILE=os.path.join(self.dir.name, "ctx"),
+                                         ENV_FILE=os.path.join(self.dir.name, "llm.env"))
+        self.files.start()
 
     def tearDown(self):
+        self.files.stop()
         self.patch.stop()
         self.dir.cleanup()
 
-    def status(self, model=None, ctx=65536, selected=None, free=4000):
+    def status(self, model=None, ctx=65536, selected=None, free=4000, gpus=DESKTOP, started=0):
         """`status` with `model` running at `ctx` (None: server off) and `selected` chosen."""
         server = (None, [])
         if model:
             path = hw.find_model(model)["files"][0]["path"]
             server = (42, ["llama-server", "-m", "/x/" + os.path.basename(path), "-c", str(ctx)])
         entry = hw.find_model(selected) if selected else self.ENTRY
-        live = [dict(g, watts=None, vramUsedMiB=g["vramTotalMiB"] - free) for g in DESKTOP]
+        live = [dict(g, watts=None, vramUsedMiB=g["vramTotalMiB"] - free if g.get("metered", True) else None)
+                for g in gpus]
         with mock.patch.object(llmctl, "find_server", return_value=server), \
-             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "gpus", return_value=gpus), \
              mock.patch.object(hw, "vulkan_map", return_value={"gpu0": "Vulkan0", "gpu1": "Vulkan1"}), \
              mock.patch.object(hw, "read_live", return_value=live), \
              mock.patch.object(hw, "current_model", return_value=(entry, "")), \
@@ -224,7 +229,7 @@ class ContextCard(unittest.TestCase):
              mock.patch.object(hw, "ram_available", return_value=16 * hw.GIB), \
              mock.patch.object(hw, "chosen_ctx", return_value=(None, False)), \
              mock.patch.object(llmctl, "mode_from_args", return_value="all"), \
-             mock.patch.object(llmctl, "started_at", return_value=0), \
+             mock.patch.object(llmctl, "started_at", return_value=started), \
              mock.patch.object(llmctl, "health", return_value="ready"), \
              mock.patch.object(llmctl, "idle_seconds", return_value=0), \
              mock.patch.object(llmctl, "last_speed", return_value=None), \
@@ -254,6 +259,28 @@ class ContextCard(unittest.TestCase):
         self.remember(8192)
         ctx = self.status()
         self.assertEqual((ctx["value"], ctx["limit"]), (8192, 8192))
+
+
+    def test_an_unmetered_card_is_not_measured_and_its_saved_budget_is_ignored(self):
+        cards = [dict(g, metered=False) for g in DESKTOP]
+        self.remember(8192)                                   # what the old code saved
+        ctx = self.status("qwen4-35b-a3b", ctx=8192, gpus=cards)
+        self.assertEqual((ctx["running"], ctx["measured"], ctx["estimate"]), (8192, None, True))
+        self.assertEqual(ctx["value"], 65536)
+        self.assertGreaterEqual(ctx["limit"], 65536)
+        self.assertEqual(llmctl.read_state()["ctxBytes"][self.KEY], hw.kv_bytes(self.ENTRY, 8192))   # not rewritten
+        self.assertEqual(self.status(gpus=cards)["value"], 65536)                                    # server off
+
+    def test_only_a_later_change_counts_against_a_running_server(self):
+        later = 4_000_000_000                                 # a server started after any file here
+        hw.set_ctx(None)
+        self.assertFalse(self.status("qwen4-35b-a3b", ctx=8192, started=later)["changedSinceStart"])
+        self.assertTrue(self.status("qwen4-35b-a3b", ctx=8192, started=1)["changedSinceStart"])
+
+    def test_hand_passed_context_wins_over_the_tools(self):
+        self.assertEqual(llmctl.ctx_from_args(["llama-server", "-c", "65536", "--jinja", "-c", "8192"]), 8192)
+        self.assertEqual(llmctl.ctx_from_args(["llama-server", "-c", "65536", "--ctx-size", "4096"]), 4096)
+        self.assertIsNone(llmctl.ctx_from_args(["llama-server", "-c"]))
 
 
 class ModelSwitch(unittest.TestCase):

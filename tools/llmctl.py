@@ -92,8 +92,12 @@ def mode_from_args(args, gpu_list, vulkan):
 
 
 def ctx_from_args(args):
-    """Context size (-c) a running llama-server was started with, or None."""
-    v = args[args.index("-c") + 1] if "-c" in args[:-1] else None
+    """Context size a running llama-server was started with, or None. The last -c / --ctx-size wins:
+    what is passed by hand comes after the one this tool adds."""
+    v = None
+    for flag, value in zip(args, args[1:]):
+        if flag in ("-c", "--ctx-size"):
+            v = value
     return int(v) if v and v.isdigit() else None
 
 
@@ -103,9 +107,10 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
     key = f"{entry['id']}|{mode}"
     chosen, locked = hw.chosen_ctx()
     sel = hw.selected(mode, gpu_list)
-    remembered = key in st.get("ctxBytes", {})
-    if running_ctx:
-        avail, estimate = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx), False
+    remembered = key in st.get("ctxBytes", {}) and hw.measurable(sel)
+    live = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx) if running_ctx else None
+    if live is not None:
+        avail, estimate = live, False
     elif remembered:
         avail, estimate = st["ctxBytes"][key], True
     else:
@@ -114,6 +119,8 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
     value = hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
     if estimate and not remembered and not chosen:
         avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
+    if estimate and running_ctx:
+        avail = max(avail, hw.kv_bytes(entry, running_ctx))   # it is running, so it fits
     return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
             "value": value,
             "running": running_ctx, "memoryBound": hw.ctx_limit(entry, avail) < hw.ctx_steps(entry)[-1],
@@ -333,6 +340,8 @@ def status(extra_watts, light):
         elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
             ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
         out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0)
+        # A server started with its own -c differs from `value` too: only a later change counts.
+        out["context"]["changedSinceStart"] = bool(pid) and hw.ctx_changed_at() > out["startedAt"]
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()

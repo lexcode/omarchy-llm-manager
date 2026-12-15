@@ -356,6 +356,16 @@ class ContextSlider(unittest.TestCase):
         budget = hw.live_ctx_budget(self.ENTRY, sel, self.live(0), 8 * hw.GIB, 65536)
         self.assertEqual(hw.ctx_limit(self.ENTRY, budget), 65536)
 
+    def test_a_card_without_a_used_reading_is_unmeasured(self):
+        live = [dict(g, vramUsedMiB=None) for g in DESKTOP]     # Intel, iGPU or Arc
+        self.assertIsNone(hw.live_ctx_budget(self.ENTRY, hw.selected("gpu0", DESKTOP), live, 8 * hw.GIB, 8192))
+
+    def test_a_start_ignores_a_budget_saved_for_an_unmetered_card(self):
+        cards = [dict(g, metered=False) for g in DESKTOP]
+        saved = {f"{self.ENTRY['id']}|all": hw.kv_bytes(self.ENTRY, 8192)}
+        with mock.patch.object(hw, "chosen_ctx", return_value=(None, False)):
+            self.assertEqual(hw.default_ctx(self.ENTRY, cards, 31 * hw.GIB, "all", saved), 65536)
+
     def test_cpu_run_uses_spare_ram(self):
         budget = hw.live_ctx_budget(self.ENTRY, [], self.live(0), 6 * hw.GIB, 0)
         self.assertEqual(hw.ctx_limit(self.ENTRY, budget), 131072)     # 3 GiB / 24 KiB

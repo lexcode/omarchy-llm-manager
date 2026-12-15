@@ -248,12 +248,13 @@ def gpus(probe=False):
         name = short_name(raw)
         vram = read_int(f"{dev}/mem_info_vram_total")
         vram_mib = vram // MIB if vram else None
-        apu = None
+        apu, smi_row = None, None
         if vendor == "nvidia":
             smi = _nvidia_smi()
             if nv_seen < len(smi):
-                name = short_name(smi[nv_seen]["name"])
-                vram_mib = smi[nv_seen]["total"] or vram_mib
+                smi_row = smi[nv_seen]
+                name = short_name(smi_row["name"])
+                vram_mib = smi_row["total"] or vram_mib
             nv_seen += 1
         elif vendor == "amd":
             apus = _kfd_apu_minors() if apus is None else apus
@@ -262,6 +263,8 @@ def gpus(probe=False):
         gtt = read_int(f"{dev}/mem_info_gtt_total")
         out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),
                     "integrated": integrated, "vramTotalMiB": vram_mib, "card": card, "slot": slot,
+                    "metered": bool(smi_row and smi_row["used"] is not None) if vendor == "nvidia"
+                               else os.path.exists(f"{dev}/mem_info_{'gtt' if integrated else 'vram'}_used"),
                     "gttMiB": gtt // MIB if gtt else None})
     fill_unknown_vram(out, probe)
     return out
@@ -624,16 +627,22 @@ def chosen_ctx():
 
 
 def set_ctx(tokens):
-    """Save the slider's pick; None goes back to the automatic size."""
-    if tokens is None:
+    """Save the slider's pick; None goes back to the automatic size. That is written too, not
+    deleted, so ctx_changed_at() sees it."""
+    with open(CTX_FILE + ".tmp", "w") as f:
+        f.write("auto\n" if tokens is None else f"{int(tokens)}\n")
+    os.replace(CTX_FILE + ".tmp", CTX_FILE)
+
+
+def ctx_changed_at():
+    """When the context choice last changed: the slider, or llm.env (LLM_CTX). 0 if never."""
+    times = [0]
+    for path in (CTX_FILE, ENV_FILE):
         try:
-            os.remove(CTX_FILE)
+            times.append(os.path.getmtime(path))
         except OSError:
             pass
-        return
-    with open(CTX_FILE + ".tmp", "w") as f:
-        f.write(f"{int(tokens)}\n")
-    os.replace(CTX_FILE + ".tmp", CTX_FILE)
+    return max(times)
 
 
 def context_size(entry, headroom, cap=None, measured=False):
@@ -667,12 +676,21 @@ def ctx_limit(entry, avail_bytes):
     return max([c for c in steps if kv_bytes(entry, c) <= avail_bytes] or [steps[0]])
 
 
+def measurable(sel):
+    """Whether every card of `sel` reports the memory in use (Intel's don't), so that what fits
+    can be measured. A CPU run (no cards) always can."""
+    return all(g.get("metered", True) for g in sel)
+
+
 def live_ctx_budget(entry, sel, gpu_live, ram_available, running_ctx):
     """Bytes the KV cache could use right now, from what is free: the running server's own cache
     plus the free memory it could grow into. The cache sits with the GPU layers, so on a GPU run
-    it is the free VRAM (less GPU_RESERVE per card for compute buffers); on the CPU it is spare RAM."""
+    it is the free VRAM (less GPU_RESERVE per card for compute buffers); on the CPU it is spare RAM.
+    None when a card doesn't say what is in use: unmeasured, not full and not empty."""
     mine = kv_bytes(entry, running_ctx or 0)
     cards = [g for g in gpu_live if g["id"] in {s["id"] for s in sel}]
+    if any(g["vramUsedMiB"] is None or not g["vramTotalMiB"] for g in cards):
+        return None
     if cards and all(g["integrated"] for g in cards):
         free = sum(max(0, (g["vramTotalMiB"] or 0) - (g["vramUsedMiB"] or 0)) for g in cards) * MIB - GPU_RESERVE
     elif cards:
@@ -713,7 +731,8 @@ def default_ctx(entry, gpu_list, ram, mode, measured=None):
     room = igpu_room(entry, sel)
     if room is not None:
         headroom = min(headroom, room)
-    avail = (measured or {}).get(f"{entry['id']}|{mode}")
+    # A budget saved for a card that can't be measured is not a measurement: ignore it.
+    avail = (measured or {}).get(f"{entry['id']}|{mode}") if measurable(sel) else None
     known = avail is not None
     if not known:
         avail = estimate_ctx_budget(entry, gpu_list, ram, mode)
