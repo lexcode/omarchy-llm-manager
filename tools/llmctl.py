@@ -101,14 +101,15 @@ def ctx_from_args(args):
     return int(v) if v and v.isdigit() else None
 
 
-def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed=False):
+def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed=False, ready=False):
     """What the card's context slider needs. The limit follows the memory that is free right now
-    while the server runs (and is remembered for the next time it is off)."""
+    once the server is ready (and is remembered for the next time it is off). While it loads, the
+    weights aren't in memory yet, so what is free says nothing."""
     key = f"{entry['id']}|{mode}"
     chosen, locked = hw.chosen_ctx()
     sel = hw.selected(mode, gpu_list)
     remembered = key in st.get("ctxBytes", {}) and hw.measurable(sel)
-    live = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx) if running_ctx else None
+    live = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx) if running_ctx and ready else None
     if live is not None:
         avail, estimate = live, False
     elif remembered:
@@ -341,10 +342,12 @@ def status(extra_watts, light):
             ctx_mode = out["mode"]
         elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
             ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
-        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0,
-                                      changed=bool(pid) and hw.ctx_changed_at() > out["startedAt"])
         if pid:
             out["health"] = health()
+        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0,
+                                      changed=bool(pid) and hw.ctx_changed_at() > out["startedAt"],
+                                      ready=out.get("health") == "ready")
+        if pid:
             out["tokensPerSecond"] = last_speed()
             if out["health"] == "ready":
                 out["idleSeconds"] = idle_seconds(pid)
@@ -367,7 +370,7 @@ def status(extra_watts, light):
         if learned:
             save_vulkan(st, hw.slot_map(learned, gpu_list))
         c = out.get("context")
-        if c and c["measured"] and out.get("health") == "ready":      # remember what fits, for when it is off
+        if c and c["measured"]:      # remember what fits, for when it is off
             st.setdefault("ctxBytes", {})[c["key"]] = c["measured"]
         out["preferredMode"] = hw.normalize_mode(st["mode"], gpu_list)
         out["energy"] = totals(st)

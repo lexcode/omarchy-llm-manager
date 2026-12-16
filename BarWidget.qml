@@ -65,6 +65,8 @@ BarWidget {
   }
   // Red (only once the limit is measured, not guessed) when the pick is at the most the free memory can hold, or past it (memory got used since).
   readonly property bool ctxAtLimit: !!ctxInfo && !ctxInfo.estimate && !!ctxInfo.memoryBound && ctxSteps.length > 1 && (ctxIndex >= ctxLimitIndex || ctxValue > ctxInfo.limit)
+  // Running but loading (free memory not yet taken) or only guessed: no number to vouch for.
+  readonly property bool ctxUnsure: running && !!ctxInfo && (ctxInfo.estimate || info.health !== "ready")
   function tokens(n) { return n >= 1048576 ? (n / 1048576) + "M" : Math.round(n / 1024) + "K" }
   function pickCtx(n) {
     if (n === ctxValue) return
@@ -554,7 +556,7 @@ BarWidget {
           Dim {
             anchors.verticalCenter: parent.verticalCenter
             text: strings.t("context.cache").arg(Commons.I18n.formatNumber(root.ctxValue * (root.ctxInfo ? root.ctxInfo.kibPerToken : 0) / 1048576, 1))
-                  + (root.ctxInfo && root.ctxInfo.availMiB ? "  /  " + strings.t("context.free").arg(Commons.I18n.formatNumber(root.ctxInfo.availMiB / 1024, 1)) : "")
+                  + (root.ctxInfo && root.ctxInfo.availMiB && !root.ctxUnsure ? "  /  " + strings.t("context.free").arg(Commons.I18n.formatNumber(root.ctxInfo.availMiB / 1024, 1)) : "")
           }
         }
         PanelSlider {
@@ -601,8 +603,7 @@ BarWidget {
             var c = root.ctxInfo
             if (!c) return ""
             if (c.locked) return strings.t("context.locked")
-            // Running but loading (free memory not yet taken) or only guessed: no number to vouch for.
-            if (root.running && (c.estimate || root.info.health !== "ready")) return strings.t("context.applies")
+            if (root.ctxUnsure) return strings.t("context.applies")
             if (c.memoryBound && c.estimate) return strings.t("context.estimateFits").arg(root.tokens(c.limit))
             if (c.memoryBound && !root.ctxAtLimit) return strings.t("context.hintFits").arg(root.tokens(c.limit))
             return strings.t(c.estimate ? "context.estimate" : "context.hint")

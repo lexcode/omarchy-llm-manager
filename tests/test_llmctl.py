@@ -211,7 +211,7 @@ class ContextCard(unittest.TestCase):
         self.patch.stop()
         self.dir.cleanup()
 
-    def status(self, model=None, ctx=65536, selected=None, free=4000, gpus=DESKTOP, started=0):
+    def status(self, model=None, ctx=65536, selected=None, free=4000, gpus=DESKTOP, started=0, health="ready"):
         """`status` with `model` running at `ctx` (None: server off) and `selected` chosen."""
         server = (None, [])
         if model:
@@ -230,7 +230,7 @@ class ContextCard(unittest.TestCase):
              mock.patch.object(hw, "chosen_ctx", return_value=(None, False)), \
              mock.patch.object(llmctl, "mode_from_args", return_value="all"), \
              mock.patch.object(llmctl, "started_at", return_value=started), \
-             mock.patch.object(llmctl, "health", return_value="ready"), \
+             mock.patch.object(llmctl, "health", return_value=health), \
              mock.patch.object(llmctl, "idle_seconds", return_value=0), \
              mock.patch.object(llmctl, "last_speed", return_value=None), \
              mock.patch("builtins.print") as out:
@@ -244,6 +244,11 @@ class ContextCard(unittest.TestCase):
         ctx = self.status("qwen4-35b-a3b", selected="qwen3-8b")
         self.assertEqual((ctx["running"], ctx["measured"]), (None, None))
         self.assertFalse([k for k in llmctl.read_state().get("ctxBytes", {}) if k.startswith("qwen3-8b|")])
+
+    def test_a_loading_server_is_not_measured(self):
+        self.remember(8192)
+        ctx = self.status("qwen4-35b-a3b", ctx=8192, free=16000, health="loading")    # weights not in VRAM yet
+        self.assertEqual((ctx["limit"], ctx["estimate"], ctx["measured"]), (8192, True, None))
 
     def test_automatic_while_running_shows_what_a_restart_would_use(self):
         self.remember(131072)
