@@ -53,6 +53,7 @@ BarWidget {
     || (info.mode === "cpu" && !!modeInfo && !!modeInfo.cpuFallback)
   // Context slider: the pick shows at once, until status reports it saved.
   property int chosenCtx: 0
+  property bool ctxDone: false        // the save of chosenCtx has finished, well or not
   readonly property var ctxInfo: info.context || null
   readonly property var ctxSteps: ctxInfo ? ctxInfo.steps : []
   readonly property int ctxValue: chosenCtx > 0 ? chosenCtx : (ctxInfo ? ctxInfo.value : 0)
@@ -68,12 +69,12 @@ BarWidget {
   function pickCtx(n) {
     if (n === ctxValue) return
     chosenCtx = n
+    ctxDone = false
     act(["ctx", String(n)])
   }
   readonly property bool needsRestart: running && (!modeMatches
     || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel)
-    || (!!ctxInfo && !!ctxInfo.running && ctxValue !== ctxInfo.running
-        && (chosenCtx > 0 || ctxInfo.changedSinceStart)))
+    || (!!ctxInfo && !!ctxInfo.running && ctxValue !== ctxInfo.running))
   readonly property string phase: {
     if (pending === "stop") return "stopping"
     if (!running) return pending === "start" ? "starting" : "off"
@@ -114,6 +115,7 @@ BarWidget {
   function poll() {
     if (statusProc.running) return
     var light = !running && !popupOpen && pending === ""
+    statusProc.afterCtx = ctxDone       // a status already running may not see the save
     statusProc.command = ["python3", tool, "status", "--extra-watts", String(extraWatts)].concat(light ? ["--light"] : [])
     statusProc.running = true
   }
@@ -162,6 +164,7 @@ BarWidget {
 
   Process {
     id: statusProc
+    property bool afterCtx: false
     stdout: StdioCollector {
       onStreamFinished: {
         var parsed
@@ -178,7 +181,7 @@ BarWidget {
         if (root.pending === "stop" && !parsed.running) root.pending = ""
         if (root.chosenMode !== "" && root.chosenMode === parsed.preferredMode && !parsed.running) root.chosenMode = ""
         if (root.chosenModel !== "" && root.chosenModel === parsed.modelId) root.chosenModel = ""
-        if (root.chosenCtx > 0 && parsed.context && parsed.context.chosen === root.chosenCtx) root.chosenCtx = 0
+        if (statusProc.afterCtx && root.ctxDone) { root.chosenCtx = 0; root.ctxDone = false }
         if (root.autoStopMinutes > 0 && parsed.running && parsed.health === "ready" && root.pending === ""
             && parsed.idleSeconds !== undefined && parsed.idleSeconds >= root.autoStopMinutes * 60) {
           var w = parsed.watts || 0
@@ -201,6 +204,7 @@ BarWidget {
       // A model switch that failed (not downloaded, unknown) mustn't stay shown as picked.
       var c = actionProc.command
       if (exitCode !== 0 && c[2] === "model" && root.chosenModel === c[3]) root.chosenModel = ""
+      if (c[2] === "ctx" && c[3] === String(root.chosenCtx)) root.ctxDone = true
       if (root.queue.length > 0) {
         var next = root.queue[0]
         root.queue = root.queue.slice(1)

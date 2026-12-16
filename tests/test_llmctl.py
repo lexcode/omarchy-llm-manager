@@ -247,7 +247,8 @@ class ContextCard(unittest.TestCase):
 
     def test_automatic_while_running_shows_what_a_restart_would_use(self):
         self.remember(131072)
-        ctx = self.status("qwen4-35b-a3b", ctx=8192)         # e.g. started with a pick since removed
+        hw.set_ctx(None)                                      # a pick removed after the start
+        ctx = self.status("qwen4-35b-a3b", ctx=8192, started=1)
         self.assertEqual((ctx["running"], ctx["value"]), (8192, 65536))
 
     def test_an_automatic_start_does_not_ask_for_a_restart(self):
@@ -266,16 +267,16 @@ class ContextCard(unittest.TestCase):
         self.remember(8192)                                   # what the old code saved
         ctx = self.status("qwen4-35b-a3b", ctx=8192, gpus=cards)
         self.assertEqual((ctx["running"], ctx["measured"], ctx["estimate"]), (8192, None, True))
-        self.assertEqual(ctx["value"], 65536)
-        self.assertGreaterEqual(ctx["limit"], 65536)
+        self.assertEqual(ctx["value"], 8192)                  # the running size
+        self.assertGreaterEqual(ctx["limit"], 8192)
         self.assertEqual(llmctl.read_state()["ctxBytes"][self.KEY], hw.kv_bytes(self.ENTRY, 8192))   # not rewritten
         self.assertEqual(self.status(gpus=cards)["value"], 65536)                                    # server off
 
     def test_only_a_later_change_counts_against_a_running_server(self):
         later = 4_000_000_000                                 # a server started after any file here
         hw.set_ctx(None)
-        self.assertFalse(self.status("qwen4-35b-a3b", ctx=8192, started=later)["changedSinceStart"])
-        self.assertTrue(self.status("qwen4-35b-a3b", ctx=8192, started=1)["changedSinceStart"])
+        self.assertEqual(self.status("qwen4-35b-a3b", ctx=8192, started=later)["value"], 8192)
+        self.assertEqual(self.status("qwen4-35b-a3b", ctx=8192, started=1)["value"], 65536)
 
     def test_hand_passed_context_wins_over_the_tools(self):
         self.assertEqual(llmctl.ctx_from_args(["llama-server", "-c", "65536", "--jinja", "-c", "8192"]), 8192)
@@ -308,6 +309,20 @@ class CtxCommand(unittest.TestCase):
         self.assertEqual(self.saved("5000"), 4096)
         self.assertEqual(self.saved("30000"), 24576)
         self.assertEqual(self.saved("65536"), 65536)
+
+
+    def test_only_a_usable_llm_ctx_refuses_the_pick(self):
+        with mock.patch.object(hw, "setting", side_effect=lambda k, d=None: "32k" if k == "LLM_CTX" else d), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
+             mock.patch.object(hw, "set_ctx") as save, \
+             mock.patch.object(llmctl, "sync_pi_unless_running"):
+            self.assertEqual(llmctl.set_ctx("32768"), 0)
+        save.assert_called_once_with(32768)
+        with mock.patch.object(hw, "setting", return_value="32768"), \
+             mock.patch.object(hw, "set_ctx") as save, mock.patch("sys.stderr"):
+            self.assertEqual(llmctl.set_ctx("8192"), 1)
+        save.assert_not_called()
 
 
 class PiWhileRunning(unittest.TestCase):

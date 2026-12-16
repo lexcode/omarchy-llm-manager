@@ -366,6 +366,12 @@ class ContextSlider(unittest.TestCase):
         with mock.patch.object(hw, "chosen_ctx", return_value=(None, False)):
             self.assertEqual(hw.default_ctx(self.ENTRY, cards, 31 * hw.GIB, "all", saved), 65536)
 
+    def test_a_pick_on_an_igpu_stays_inside_shared_memory(self):
+        entry = hw.find_model("qwen3-8b")
+        gtt = int((hw.weights(entry) * 1.15 + hw.kv_bytes(entry, 8192)) // hw.MIB) + 1
+        with mock.patch.object(hw, "chosen_ctx", return_value=(32768, False)):
+            self.assertEqual(hw.default_ctx(entry, [dict(LAPTOP[0], gttMiB=gtt)], 64 * hw.GIB, "gpu0"), 8192)
+
     def test_cpu_run_uses_spare_ram(self):
         budget = hw.live_ctx_budget(self.ENTRY, [], self.live(0), 6 * hw.GIB, 0)
         self.assertEqual(hw.ctx_limit(self.ENTRY, budget), 131072)     # 3 GiB / 24 KiB

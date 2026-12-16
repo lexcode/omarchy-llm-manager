@@ -101,7 +101,7 @@ def ctx_from_args(args):
     return int(v) if v and v.isdigit() else None
 
 
-def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
+def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed=False):
     """What the card's context slider needs. The limit follows the memory that is free right now
     while the server runs (and is remembered for the next time it is off)."""
     key = f"{entry['id']}|{mode}"
@@ -115,8 +115,10 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st):
         avail, estimate = st["ctxBytes"][key], True
     else:
         avail, estimate = hw.estimate_ctx_budget(entry, gpu_list, ram, mode), True
-    # What a (re)start would use; while running, a difference from `running` offers the restart.
-    value = hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
+    # While running: the running size, until the choice changes after the start (a server started
+    # with its own -c differs from what a start would use). A difference offers the restart.
+    value = running_ctx if running_ctx and not changed else \
+        hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
     if estimate and not remembered and not chosen:
         avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
     if estimate and running_ctx:
@@ -339,9 +341,8 @@ def status(extra_watts, light):
             ctx_mode = out["mode"]
         elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
             ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
-        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0)
-        # A server started with its own -c differs from `value` too: only a later change counts.
-        out["context"]["changedSinceStart"] = bool(pid) and hw.ctx_changed_at() > out["startedAt"]
+        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0,
+                                      changed=bool(pid) and hw.ctx_changed_at() > out["startedAt"])
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()
@@ -636,7 +637,7 @@ def set_model(model_id):
 
 def set_ctx(value):
     """`ctx 65536` saves the slider's pick for the next start; `ctx auto` goes back to automatic."""
-    if hw.setting("LLM_CTX"):
+    if hw.chosen_ctx()[1]:          # only a number locks; anything else is ignored by a start too
         print(f"LLM_CTX is set (environment or {hw.ENV_FILE}); remove it to choose the context here.", file=sys.stderr)
         return 1
     if value == "auto":

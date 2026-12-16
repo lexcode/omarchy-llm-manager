@@ -706,7 +706,9 @@ def estimate_ctx_budget(entry, gpu_list, ram, mode):
     on the CPU it is spare RAM. Rough on purpose: the first run replaces it with a measurement."""
     cards = [g for g in selected(mode, gpu_list) if not g["integrated"]]
     if not cards:
-        return max(0, capacity(gpu_list, ram, mode) - weights(entry)) * 0.6
+        budget = max(0, capacity(gpu_list, ram, mode) - weights(entry)) * 0.6
+        room = igpu_room(entry, selected(mode, gpu_list))       # an iGPU is held to its GTT too
+        return budget if room is None else max(0, min(budget, room))
     vram = sum((g["vramTotalMiB"] or 0) for g in cards) * MIB
     return max(0, vram - min(weights(entry) * 1.05, vram * 0.9) - GPU_RESERVE * len(cards))
 
