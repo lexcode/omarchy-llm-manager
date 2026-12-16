@@ -211,7 +211,7 @@ class ContextCard(unittest.TestCase):
         self.patch.stop()
         self.dir.cleanup()
 
-    def status(self, model=None, ctx=65536, selected=None, free=4000, gpus=DESKTOP, started=0, health="ready"):
+    def status(self, model=None, ctx=65536, selected=None, free=4000, gpus=DESKTOP, started=0, health="ready", on_read=lambda: None):
         """`status` with `model` running at `ctx` (None: server off) and `selected` chosen."""
         server = (None, [])
         if model:
@@ -223,14 +223,14 @@ class ContextCard(unittest.TestCase):
         with mock.patch.object(llmctl, "find_server", return_value=server), \
              mock.patch.object(hw, "gpus", return_value=gpus), \
              mock.patch.object(hw, "vulkan_map", return_value={"gpu0": "Vulkan0", "gpu1": "Vulkan1"}), \
-             mock.patch.object(hw, "read_live", return_value=live), \
+             mock.patch.object(hw, "read_live", side_effect=lambda gl: on_read() or live), \
              mock.patch.object(hw, "current_model", return_value=(entry, "")), \
              mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
              mock.patch.object(hw, "ram_available", return_value=16 * hw.GIB), \
              mock.patch.object(hw, "chosen_ctx", return_value=(None, False)), \
              mock.patch.object(llmctl, "mode_from_args", return_value="all"), \
              mock.patch.object(llmctl, "started_at", return_value=started), \
-             mock.patch.object(llmctl, "health", return_value=health), \
+             mock.patch.object(llmctl, "health", side_effect=health if callable(health) else lambda: health), \
              mock.patch.object(llmctl, "idle_seconds", return_value=0), \
              mock.patch.object(llmctl, "last_speed", return_value=None), \
              mock.patch("builtins.print") as out:
@@ -249,6 +249,19 @@ class ContextCard(unittest.TestCase):
         self.remember(8192)
         ctx = self.status("qwen4-35b-a3b", ctx=8192, free=16000, health="loading")    # weights not in VRAM yet
         self.assertEqual((ctx["limit"], ctx["estimate"], ctx["measured"]), (8192, True, None))
+
+    def test_a_loading_server_does_not_raise_the_limit_to_its_own_size(self):
+        off = self.status()["limit"]                          # nothing measured yet
+        self.assertLess(off, 262144)
+        self.assertEqual(self.status("qwen4-35b-a3b", ctx=262144, health="loading")["limit"], off)
+        self.remember(8192)
+        self.assertEqual(self.status("qwen4-35b-a3b", ctx=262144, health="loading")["limit"], 8192)
+
+    def test_readiness_is_checked_before_the_memory_is_read(self):
+        calls = []
+        self.status("qwen4-35b-a3b", health=lambda: calls.append("health") or "ready",
+                    on_read=lambda: calls.append("read"))
+        self.assertEqual(calls, ["health", "read"])
 
     def test_automatic_while_running_shows_what_a_restart_would_use(self):
         self.remember(131072)

@@ -121,9 +121,11 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed
     value = running_ctx if running_ctx and not changed else \
         hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
     if estimate and not remembered and not chosen:
-        avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
-    if estimate and running_ctx:
-        avail = max(avail, hw.kv_bytes(entry, running_ctx))   # it is running, so it fits
+        auto = value if ready or not running_ctx else \
+            hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
+        avail = max(avail, hw.kv_bytes(entry, auto))       # a guess must not call the automatic size too big
+    if estimate and running_ctx and ready:
+        avail = max(avail, hw.kv_bytes(entry, running_ctx))   # it is loaded, so it fits
     return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
             "value": value,
             "running": running_ctx, "memoryBound": hw.ctx_limit(entry, avail) < hw.ctx_steps(entry)[-1],
@@ -328,6 +330,8 @@ def status(extra_watts, light):
         out["modes"] = hw.modes_for(entry, gpu_list, ram)
         out["models"] = [{"id": m["id"], "name": m["name"], "fits": hw.fits(m, gpu_list, ram)}
                          for m in hw.catalog() if m["id"] == entry["id"] or hw.downloaded(m)]
+        if pid:
+            out["health"] = health()        # before the memory is read: "ready" must cover the reading
         gpus = hw.read_live(gpu_list)
         mode = out.get("mode")
         inuse = {g["id"] for g in hw.selected(mode, gpu_list)} if pid else set()
@@ -342,8 +346,6 @@ def status(extra_watts, light):
             ctx_mode = out["mode"]
         elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
             ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
-        if pid:
-            out["health"] = health()
         out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0,
                                       changed=bool(pid) and hw.ctx_changed_at() > out["startedAt"],
                                       ready=out.get("health") == "ready")
