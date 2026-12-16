@@ -24,6 +24,22 @@ LIST_DEVICES = """Available devices:
 LAPTOP_DEVICES = "Available devices:\n  Vulkan0: AMD Radeon Vega 8 Graphics (RADV RAVEN) (15776 MiB, 15119 MiB free)\n"
 
 
+_ISOLATE = []
+
+
+def setUpModule():
+    # The slider's pick (~/ai/ctx) must not leak into plans built from simulated machines.
+    d = tempfile.TemporaryDirectory()
+    p = mock.patch.object(hw, "CTX_FILE", os.path.join(d.name, "ctx"))
+    p.start()
+    _ISOLATE.extend([p, d])
+
+
+def tearDownModule():
+    _ISOLATE[0].stop()
+    _ISOLATE[1].cleanup()
+
+
 def build(gpus, ram_gib, mode, env=None, model=None, on_disk=None):
     """build_command on a simulated machine. on_disk: model ids downloaded (None = all)."""
     text = LIST_DEVICES if len(gpus) == 2 else LAPTOP_DEVICES if gpus and gpus[0]["integrated"] else ""
@@ -106,7 +122,8 @@ class Parsing(unittest.TestCase):
 class VramCache(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.patch = mock.patch.object(hw, "VRAM_CACHE", os.path.join(self.dir.name, "vram.json"))
+        self.patch = mock.patch.multiple(hw, VRAM_CACHE=os.path.join(self.dir.name, "vram.json"),
+                                         LLAMA_SERVER=sys.executable)    # any executable: installed
         self.patch.start()
 
     def tearDown(self):
@@ -126,12 +143,26 @@ class VramCache(unittest.TestCase):
         self.assertEqual((first[0]["vramTotalMiB"], again[0]["vramTotalMiB"]), (16288, 16288))
         self.assertEqual(ask.call_count, 1)
 
+    def test_nothing_is_remembered_before_llama_server_is_installed(self):
+        with mock.patch.object(hw, "LLAMA_SERVER", os.path.join(self.dir.name, "missing")), \
+                mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
+            for _ in range(2):
+                hw.fill_unknown_vram(self.arc())
+        self.assertEqual(ask.call_count, 2)
+
     def test_a_card_vulkan_cannot_size_is_not_asked_every_poll(self):
-        with mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
+        with mock.patch.object(hw.os, "access", return_value=True), \
+                mock.patch.object(hw, "list_vulkan_devices", return_value=[]) as ask:
             for _ in range(3):
                 hw.fill_unknown_vram(self.arc())
             hw.fill_unknown_vram(self.arc(), probe=True)   # a start asks again
         self.assertEqual(ask.call_count, 2)
+
+    def test_unknown_is_not_remembered_before_llama_server_is_installed(self):
+        with mock.patch.object(hw.os, "access", return_value=False), \
+                mock.patch.object(hw, "list_vulkan_devices", return_value=[]):
+            hw.fill_unknown_vram(self.arc())
+        self.assertFalse(os.path.exists(hw.VRAM_CACHE))
 
 
 class Modes(unittest.TestCase):
@@ -305,6 +336,95 @@ class Plans(unittest.TestCase):
 
     def test_context_override(self):
         self.assertEqual(arg(build(LAPTOP, 21.4, "cpu", {"LLM_CTX": "8192"})[0], "-c"), "8192")
+
+
+class ContextSlider(unittest.TestCase):
+    ENTRY = hw.find_model("qwen4-35b-a3b")
+
+    def live(self, free):
+        """Both desktop GPUs, each with `free` MiB free."""
+        return [dict(g, vramUsedMiB=g["vramTotalMiB"] - free) for g in DESKTOP]
+
+    def test_limit_follows_free_vram(self):
+        sel = hw.selected("all", DESKTOP)
+        small = hw.live_ctx_budget(self.ENTRY, sel, self.live(1500), 8 * hw.GIB, 65536)
+        big = hw.live_ctx_budget(self.ENTRY, sel, self.live(4000), 8 * hw.GIB, 65536)
+        self.assertLess(hw.ctx_limit(self.ENTRY, small), hw.ctx_limit(self.ENTRY, big))
+
+    def test_running_cache_counts_as_available(self):
+        sel = hw.selected("all", DESKTOP)
+        budget = hw.live_ctx_budget(self.ENTRY, sel, self.live(0), 8 * hw.GIB, 65536)
+        self.assertEqual(hw.ctx_limit(self.ENTRY, budget), 65536)
+
+    def test_a_card_without_a_used_reading_is_unmeasured(self):
+        live = [dict(g, vramUsedMiB=None) for g in DESKTOP]     # Intel, iGPU or Arc
+        self.assertIsNone(hw.live_ctx_budget(self.ENTRY, hw.selected("gpu0", DESKTOP), live, 8 * hw.GIB, 8192))
+
+    def test_a_start_ignores_a_budget_saved_for_an_unmetered_card(self):
+        cards = [dict(g, metered=False) for g in DESKTOP]
+        saved = {f"{self.ENTRY['id']}|all": hw.kv_bytes(self.ENTRY, 8192)}
+        with mock.patch.object(hw, "chosen_ctx", return_value=(None, False)):
+            self.assertEqual(hw.default_ctx(self.ENTRY, cards, 31 * hw.GIB, "all", saved), 65536)
+
+    def test_a_pick_on_an_igpu_stays_inside_shared_memory(self):
+        entry = hw.find_model("qwen3-8b")
+        gtt = int((hw.weights(entry) * 1.15 + hw.kv_bytes(entry, 8192)) // hw.MIB) + 1
+        with mock.patch.object(hw, "chosen_ctx", return_value=(32768, False)):
+            self.assertEqual(hw.default_ctx(entry, [dict(LAPTOP[0], gttMiB=gtt)], 64 * hw.GIB, "gpu0"), 8192)
+
+    def test_cpu_run_uses_spare_ram(self):
+        budget = hw.live_ctx_budget(self.ENTRY, [], self.live(0), 6 * hw.GIB, 0)
+        self.assertEqual(hw.ctx_limit(self.ENTRY, budget), 131072)     # 3 GiB / 24 KiB
+
+    def test_model_limit_caps_the_steps(self):
+        small = hw.find_model("qwen3-8b")
+        self.assertEqual(hw.ctx_steps(small)[-1], 32768)      # 40960 is not a slider step
+        self.assertEqual(hw.ctx_limit(small, 10 ** 12), hw.ctx_steps(small)[-1])
+
+    def test_never_below_the_smallest_step(self):
+        self.assertEqual(hw.ctx_limit(self.ENTRY, 0), hw.ctx_steps(self.ENTRY)[0])
+
+    def test_slider_choice_is_used_and_env_wins(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hw, "CTX_FILE", os.path.join(d, "ctx")):
+            hw.set_ctx(131072)
+            self.assertEqual(hw.chosen_ctx(), (131072, False))
+            with mock.patch.dict(os.environ, {"LLM_CTX": "8192"}):
+                self.assertEqual(hw.chosen_ctx(), (8192, True))
+            with mock.patch.object(hw, "estimate_ctx_budget", return_value=64 * hw.GIB):   # as if measured to fit
+                argv, _ = build(DESKTOP, 31, "all")
+            self.assertEqual(arg(argv, "-c"), "131072")
+            hw.set_ctx(None)
+            self.assertEqual(hw.chosen_ctx(), (None, False))
+
+    def test_saved_pick_is_clamped_to_the_model(self):
+        small = hw.find_model("qwen3-8b")
+        with mock.patch.object(hw, "CTX_FILE", os.path.join(tempfile.gettempdir(), "no-such-ctx")):
+            with mock.patch.object(hw, "chosen_ctx", return_value=(262144, False)):
+                self.assertEqual(hw.context_size(small, 0), 32768)
+
+    def test_start_holds_a_stale_pick_to_what_fits(self):
+        with mock.patch.object(hw, "chosen_ctx", return_value=(1048576, False)):
+            key = f"{self.ENTRY['id']}|all"
+            small = hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", {key: 2 * hw.GIB})
+            self.assertEqual(small, hw.ctx_limit(self.ENTRY, 2 * hw.GIB))
+            self.assertLess(small, hw.ctx_steps(self.ENTRY)[-1])
+        with mock.patch.object(hw, "chosen_ctx", return_value=(1048576, True)):     # LLM_CTX is never capped
+            self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", {key: 2 * hw.GIB}),
+                             hw.ctx_steps(self.ENTRY)[-1])
+
+    def test_automatic_size_obeys_a_measured_budget(self):
+        key = f"{self.ENTRY['id']}|all"
+        measured = {key: hw.kv_bytes(self.ENTRY, 8192)}
+        with mock.patch.object(hw, "chosen_ctx", return_value=(None, False)):
+            self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all"), 65536)
+            self.assertEqual(hw.default_ctx(self.ENTRY, DESKTOP, 31 * hw.GIB, "all", measured), 8192)
+            argv, _ = build(DESKTOP, 31, "all")
+            self.assertEqual(arg(argv, "-c"), "65536")      # an estimate alone doesn't shrink a first start
+
+    def test_stopped_estimate_is_gpu_aware(self):
+        gpu_run = hw.estimate_ctx_budget(self.ENTRY, DESKTOP, 31 * hw.GIB, "all")
+        self.assertLess(gpu_run, 3 * hw.GIB)
+        self.assertGreater(hw.estimate_ctx_budget(self.ENTRY, DESKTOP, 64 * hw.GIB, "cpu"), 0)
 
 
 if __name__ == "__main__":

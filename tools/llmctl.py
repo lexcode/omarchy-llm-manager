@@ -7,6 +7,7 @@
   llmctl.py stop                                 SIGTERM llama-server, SIGKILL after 15 s
   llmctl.py mode MODE                            remember the choice for next start
   llmctl.py model ID                             switch to another downloaded model (next start)
+  llmctl.py ctx TOKENS|auto                      the context the next start uses (the card's slider)
   llmctl.py hw                                   what this machine has and which model fits
   llmctl.py models                               the catalog: what fits, what's downloaded, the suggestion
   llmctl.py modes [--model ID]                   where it can run, and whether the model fits there
@@ -88,6 +89,46 @@ def mode_from_args(args, gpu_list, vulkan):
     if None in found:
         return hw.default_mode(gpu_list)
     return "all" if len(found) > 1 else found[0]
+
+
+def ctx_from_args(args):
+    """Context size a running llama-server was started with, or None. The last -c / --ctx-size wins:
+    what is passed by hand comes after the one this tool adds."""
+    v = None
+    for flag, value in zip(args, args[1:]):
+        if flag in ("-c", "--ctx-size"):
+            v = value
+    return int(v) if v and v.isdigit() else None
+
+
+def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed=False):
+    """What the card's context slider needs. The limit follows the memory that is free right now
+    while the server runs (and is remembered for the next time it is off)."""
+    key = f"{entry['id']}|{mode}"
+    chosen, locked = hw.chosen_ctx()
+    sel = hw.selected(mode, gpu_list)
+    remembered = key in st.get("ctxBytes", {}) and hw.measurable(sel)
+    live = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx) if running_ctx else None
+    if live is not None:
+        avail, estimate = live, False
+    elif remembered:
+        avail, estimate = st["ctxBytes"][key], True
+    else:
+        avail, estimate = hw.estimate_ctx_budget(entry, gpu_list, ram, mode), True
+    # While running: the running size, until the choice changes after the start (a server started
+    # with its own -c differs from what a start would use). A difference offers the restart.
+    value = running_ctx if running_ctx and not changed else \
+        hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
+    if estimate and not remembered and not chosen:
+        avail = max(avail, hw.kv_bytes(entry, value))      # a guess must not call the automatic size too big
+    if estimate and running_ctx:
+        avail = max(avail, hw.kv_bytes(entry, running_ctx))   # it is running, so it fits
+    return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
+            "value": value,
+            "running": running_ctx, "memoryBound": hw.ctx_limit(entry, avail) < hw.ctx_steps(entry)[-1],
+            "kibPerToken": entry["kv_kib_per_token"],
+            "availMiB": int(avail // hw.MIB), "estimate": estimate, "key": key,
+            "measured": None if estimate else int(avail)}
 
 
 def model_from_args(args):
@@ -292,6 +333,16 @@ def status(extra_watts, light):
         for g in gpus:
             g["inUse"] = g["id"] in inuse
         out["gpus"] = gpus
+        st0 = read_state()
+        ctx_mode = hw.normalize_mode(st0["mode"], gpu_list)
+        # Only a server running the chosen model says anything about that model's context.
+        same = bool(pid) and out["runningModel"] == entry["id"]
+        if same:
+            ctx_mode = out["mode"]
+        elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
+            ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
+        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0,
+                                      changed=bool(pid) and hw.ctx_changed_at() > out["startedAt"])
         if pid:
             out["health"] = health()
             out["tokensPerSecond"] = last_speed()
@@ -315,6 +366,9 @@ def status(extra_watts, light):
             meter(st, pid, out.get("watts"))
         if learned:
             save_vulkan(st, hw.slot_map(learned, gpu_list))
+        c = out.get("context")
+        if c and c["measured"] and out.get("health") == "ready":      # remember what fits, for when it is off
+            st.setdefault("ctxBytes", {})[c["key"]] = c["measured"]
         out["preferredMode"] = hw.normalize_mode(st["mode"], gpu_list)
         out["energy"] = totals(st)
     if light and not learned:
@@ -324,11 +378,13 @@ def status(extra_watts, light):
     print(json.dumps(out))
 
 
-def remember(info):
+def remember(info, save_mode=True):
     """Save the mode the user chose (not a one-off CPU fallback), and which VulkanN each GPU
-    was. A CPU-only start doesn't look the cards up, so it keeps the map an earlier start saved."""
+    was. A CPU-only start doesn't look the cards up, so it keeps the map an earlier start saved.
+    save_mode=False (a run from the terminal) keeps the saved mode and saves only the map."""
     def save(st):
-        st["mode"] = info.get("requestedKey") or info.get("requested") or info["mode"]
+        if save_mode:
+            st["mode"] = info.get("requestedKey") or info.get("requested") or info["mode"]
         if info.get("vulkanBySlot"):
             save_vulkan(st, info["vulkanBySlot"])
     with_state(save)
@@ -345,11 +401,9 @@ def start(mode):
         return
     if not mode:
         mode = with_state(lambda st: st["mode"])
-    if not os.access(hw.LLAMA_SERVER, os.X_OK):
-        print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
-        sys.exit(1)
+    need_server()
     try:
-        argv, info = hw.build_command(mode)
+        argv, info = hw.build_command(mode, measured=read_state().get("ctxBytes"))
     except hw.ModelMissing as e:
         log_line(f"error: {e}")             # the widget shows the log's last error
         print(e, file=sys.stderr)
@@ -369,13 +423,20 @@ def start(mode):
                          start_new_session=True, cwd=HOME)
 
 
+def need_server():
+    if not os.access(hw.LLAMA_SERVER, os.X_OK):
+        print(f"llama-server not found at {hw.LLAMA_SERVER}. Run install.sh first.", file=sys.stderr)
+        sys.exit(1)
+
+
 def run(mode, extra):
+    need_server()
     try:
-        argv, info = hw.build_command(mode, extra)
+        argv, info = hw.build_command(mode, extra, read_state().get("ctxBytes"))
     except hw.ModelMissing as e:
         print(e, file=sys.stderr)
         sys.exit(1)
-    remember(info)
+    remember(info, save_mode=False)         # a run from the terminal doesn't change the widget's choice
     if "-c" not in extra and "--ctx-size" not in extra:     # a context passed by hand is a one-off
         sync_pi(info["ctx"])
     print(f"{info['modelName']} on {info['mode']}, context {info['ctx']}", file=sys.stderr)
@@ -404,10 +465,13 @@ def pi_ctx(entry):
         ctx = server_ctx()
         if ctx:
             return ctx
-    try:
-        return hw.build_command(with_state(lambda st: st["mode"]))[1]["ctx"]
-    except hw.ModelMissing:
-        return hw.CTX_STEPS[0]               # nothing to run yet; the next start fixes it
+    # What a start would pick, without build_command: that asks llama-server for its Vulkan
+    # devices, which is seconds of waiting on every slider move.
+    gl, ram = hw.gpus(), hw.ram_bytes()
+    mode = hw.normalize_mode(with_state(lambda st: st["mode"]), gl)
+    if hw.igpu_too_small(entry, hw.selected(mode, gl)):
+        mode = "cpu"
+    return hw.default_ctx(entry, gl, ram, mode, read_state().get("ctxBytes"))
 
 
 def merge_provider(cur, ours):
@@ -571,6 +635,24 @@ def set_model(model_id):
     return 0
 
 
+def set_ctx(value):
+    """`ctx 65536` saves the slider's pick for the next start; `ctx auto` goes back to automatic."""
+    if hw.chosen_ctx()[1]:          # only a number locks; anything else is ignored by a start too
+        print(f"LLM_CTX is set (environment or {hw.ENV_FILE}); remove it to choose the context here.", file=sys.stderr)
+        return 1
+    if value == "auto":
+        hw.set_ctx(None)
+    elif value.isdigit() and int(value) >= 1024:
+        entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
+        steps = hw.ctx_steps(entry)         # the slider only has steps: round down to one
+        hw.set_ctx(max([c for c in steps if c <= int(value)] or [steps[0]]))
+    else:
+        print("ctx takes a number of tokens or 'auto'", file=sys.stderr)
+        return 2
+    sync_pi_unless_running()
+    return 0
+
+
 def stop():
     pid, _ = find_server()
     if not pid:
@@ -628,6 +710,8 @@ def main(argv):
         sync_pi_unless_running()            # the context can depend on where it runs
     elif cmd == "model" and len(argv) > 2:
         return set_model(argv[2])
+    elif cmd == "ctx" and len(argv) > 2:
+        return set_ctx(argv[2])
     elif cmd == "hw":
         print(json.dumps(hw.report(), indent=2))
     elif cmd == "models":

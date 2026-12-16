@@ -133,6 +133,12 @@ shows the current power draw (or today's cost, or nothing; see settings).
 - **Model:** the models you have downloaded; click one to switch. It applies
   at the next start (or **Restart to apply** while it runs). To add one, run
   `./install.sh --list` and then `./install.sh --model ID`.
+- **Context:** a slider for how many tokens the model can read at once. Its top
+  follows the memory that is free: estimated while the server is off, measured
+  while it runs (Intel GPUs don't report used memory, so there it stays an
+  estimate). The knob stops at that limit and turns red when a measured limit is
+  reached. **Automatic** drops your pick. A change applies at the next start, or
+  with **Restart to apply**.
 - **Run on:** the choices depend on the machine: *All GPUs* (only with two or
   more discrete GPUs), one entry per GPU, and *CPU only*. Each card shows its
   power in watts, its memory use, and a filled dot when the server is using it. A
@@ -192,8 +198,11 @@ If sysfs doesn't give a card's memory size (an NVIDIA card without
 | 12 GB RAM, no discrete GPU | Qwen3 8B |
 | 8 GB RAM, no discrete GPU | Qwen3 4B |
 
-**Context size** is picked from the memory left after the model (4k to 64k
-tokens), using the model's KV-cache cost per token.
+**Context size.** Left on automatic, it is picked from the memory left after the
+model, using the model's KV-cache cost per token. The widget's slider (or
+`llmctl.py ctx TOKENS`, `ctx auto` to go back) picks it by hand, from 4k up to
+what the model supports, at most 1M. The pick is saved in `~/ai/ctx` and held to
+what fits when the server starts; `LLM_CTX` wins over it and locks the slider.
 
 **Single-GPU offload.** For models without a `cpu_moe_curve`, llama.cpp's own
 `--fit` decides what goes on the GPU. Qwen4 uses `-ot per_layer_token_embd=CPU`,
@@ -290,6 +299,7 @@ tools/llmctl.py model ID                             # switch to another downloa
 tools/llmctl.py hw                                   # what this machine has (JSON)
 tools/llmctl.py models                               # the catalog: fits, downloaded, suggested
 tools/llmctl.py modes [--model ID]                   # where it can run, and whether it fits there
+tools/llmctl.py ctx TOKENS|auto                      # context size for the next start
 ```
 
 `start` moves the previous log to `~/ai/server.log.1` and starts the server
@@ -385,6 +395,7 @@ again.
 | `~/ai/llama.cpp/` | llama.cpp binaries |
 | `~/ai/models/` | Model files |
 | `~/ai/model` | Id of the installed model |
+| `~/ai/ctx` | The context picked on the slider |
 | `~/ai/llm.env` | Optional overrides (see above) |
 | `~/ai/server.log` | Server log (`server.log.1` is the previous run) |
 | `~/.local/state/lexcode-llm-manager/energy.json` | Energy totals and the saved run mode |

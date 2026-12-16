@@ -51,8 +51,30 @@ BarWidget {
   // iGPU is too small for the model runs on the CPU, so "cpu" is what it looks like running.
   readonly property bool modeMatches: !info.mode || mode === info.mode
     || (info.mode === "cpu" && !!modeInfo && !!modeInfo.cpuFallback)
+  // Context slider: the pick shows at once, until status reports it saved.
+  property int chosenCtx: 0
+  property bool ctxDone: false        // the save of chosenCtx has finished, well or not
+  readonly property var ctxInfo: info.context || null
+  readonly property var ctxSteps: ctxInfo ? ctxInfo.steps : []
+  readonly property int ctxValue: chosenCtx > 0 ? chosenCtx : (ctxInfo ? ctxInfo.value : 0)
+  readonly property int ctxLimitIndex: ctxInfo ? Math.max(0, ctxSteps.indexOf(ctxInfo.limit)) : 0
+  readonly property int ctxIndex: {
+    var idx = 0
+    for (var i = 0; i < ctxSteps.length; i++) if (ctxSteps[i] <= ctxValue) idx = i
+    return idx
+  }
+  // Red (only once the limit is measured, not guessed) when the pick is at the most the free memory can hold, or past it (memory got used since).
+  readonly property bool ctxAtLimit: !!ctxInfo && !ctxInfo.estimate && !!ctxInfo.memoryBound && ctxSteps.length > 1 && (ctxIndex >= ctxLimitIndex || ctxValue > ctxInfo.limit)
+  function tokens(n) { return n >= 1048576 ? (n / 1048576) + "M" : Math.round(n / 1024) + "K" }
+  function pickCtx(n) {
+    if (n === ctxValue) return
+    chosenCtx = n
+    ctxDone = false
+    act(["ctx", String(n)])
+  }
   readonly property bool needsRestart: running && (!modeMatches
-    || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel))
+    || (!!info.runningModel && modelId !== "" && modelId !== info.runningModel)
+    || (!!ctxInfo && !!ctxInfo.running && ctxValue !== ctxInfo.running))
   readonly property string phase: {
     if (pending === "stop") return "stopping"
     if (!running) return pending === "start" ? "starting" : "off"
@@ -93,6 +115,7 @@ BarWidget {
   function poll() {
     if (statusProc.running) return
     var light = !running && !popupOpen && pending === ""
+    statusProc.afterCtx = ctxDone       // a status already running may not see the save
     statusProc.command = ["python3", tool, "status", "--extra-watts", String(extraWatts)].concat(light ? ["--light"] : [])
     statusProc.running = true
   }
@@ -141,6 +164,7 @@ BarWidget {
 
   Process {
     id: statusProc
+    property bool afterCtx: false
     stdout: StdioCollector {
       onStreamFinished: {
         var parsed
@@ -148,7 +172,7 @@ BarWidget {
         var wasReady = root.info.health === "ready"
         // The light check while off leaves out what it would need the GPUs for; keep the last values.
         if (parsed.light)
-          ["modes", "preferredMode", "models", "modelId", "model", "modelLocked"].forEach(function(k) {
+          ["modes", "preferredMode", "models", "modelId", "model", "modelLocked", "context"].forEach(function(k) {
             if (parsed[k] === undefined && root.info[k] !== undefined) parsed[k] = root.info[k]
           })
         root.info = parsed
@@ -157,6 +181,7 @@ BarWidget {
         if (root.pending === "stop" && !parsed.running) root.pending = ""
         if (root.chosenMode !== "" && root.chosenMode === parsed.preferredMode && !parsed.running) root.chosenMode = ""
         if (root.chosenModel !== "" && root.chosenModel === parsed.modelId) root.chosenModel = ""
+        if (statusProc.afterCtx && root.ctxDone) { root.chosenCtx = 0; root.ctxDone = false }
         if (root.autoStopMinutes > 0 && parsed.running && parsed.health === "ready" && root.pending === ""
             && parsed.idleSeconds !== undefined && parsed.idleSeconds >= root.autoStopMinutes * 60) {
           var w = parsed.watts || 0
@@ -179,6 +204,7 @@ BarWidget {
       // A model switch that failed (not downloaded, unknown) mustn't stay shown as picked.
       var c = actionProc.command
       if (exitCode !== 0 && c[2] === "model" && root.chosenModel === c[3]) root.chosenModel = ""
+      if (c[2] === "ctx" && c[3] === String(root.chosenCtx)) root.ctxDone = true
       if (root.queue.length > 0) {
         var next = root.queue[0]
         root.queue = root.queue.slice(1)
@@ -318,7 +344,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(420))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
     Column {
@@ -508,6 +534,78 @@ BarWidget {
                 : ""
             }
           }
+        }
+      }
+
+      // context: how much the model can read at once. The slider's top follows the memory that
+      // is free right now; it turns red when the pick reaches what this machine can hold.
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.ctxSteps.length > 1
+        Section { text: strings.t("context").toUpperCase() }
+        Row {
+          spacing: Style.space(8)
+          Label {
+            text: strings.t("context.value").arg(root.tokens(root.ctxValue))
+            font.bold: true
+            color: root.ctxAtLimit ? Commons.Color.urgent : Commons.Color.popups.text
+          }
+          Dim {
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t("context.cache").arg(Commons.I18n.formatNumber(root.ctxValue * (root.ctxInfo ? root.ctxInfo.kibPerToken : 0) / 1048576, 1))
+                  + (root.ctxInfo && root.ctxInfo.availMiB ? "  /  " + strings.t("context.free").arg(Commons.I18n.formatNumber(root.ctxInfo.availMiB / 1024, 1)) : "")
+          }
+        }
+        PanelSlider {
+          id: ctxSlider
+          bar: root.bar
+          width: parent.width
+          integer: true
+          minimum: 0
+          maximum: Math.max(1, root.ctxSteps.length - 1)
+          step: 1
+          tickCount: root.ctxSteps.length
+          value: root.ctxIndex
+          enabled: root.pending === "" && !(root.ctxInfo && root.ctxInfo.locked)
+          opacity: enabled ? 1 : 0.5
+          fillColor: root.ctxAtLimit ? Commons.Color.urgent : Commons.Color.accent
+          knobColor: root.ctxAtLimit ? Commons.Color.urgent : Commons.Color.accent
+          // The slider can't go past what fits; the pick stops at the limit.
+          onMoved: function(v) { if (v > root.ctxLimitIndex) liveValue = root.ctxLimitIndex }
+          onReleased: function(v) { root.pickCtx(root.ctxSteps[Math.min(Math.round(v), root.ctxLimitIndex)]) }
+        }
+        Row {
+          width: parent.width
+          Dim { width: parent.width / 2; text: root.ctxSteps.length ? root.tokens(root.ctxSteps[0]) : "" }
+          Dim {
+            width: parent.width / 2
+            horizontalAlignment: Text.AlignRight
+            text: root.ctxSteps.length ? root.tokens(root.ctxSteps[root.ctxSteps.length - 1]) : ""
+          }
+        }
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          visible: root.ctxAtLimit
+          color: Commons.Color.urgent
+          opacity: 1
+          text: strings.t(root.ctxInfo && root.ctxValue > root.ctxInfo.limit ? "context.over" : "context.limit")
+                  .arg(root.ctxInfo ? root.tokens(root.ctxInfo.limit) : "")
+        }
+        Dim {
+          width: parent.width
+          wrapMode: Text.Wrap
+          text: strings.t(root.ctxInfo && root.ctxInfo.locked ? "context.locked"
+                          : root.ctxInfo && root.ctxInfo.estimate ? "context.estimate" : "context.hint")
+        }
+        Button {
+          bordered: true
+          visible: !!root.ctxInfo && !!root.ctxInfo.chosen && !root.ctxInfo.locked
+          iconText: "󰁪"
+          text: strings.t("context.auto")
+          enabled: root.pending === ""
+          onClicked: { root.chosenCtx = 0; root.act(["ctx", "auto"]) }
         }
       }
 

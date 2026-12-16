@@ -4,7 +4,7 @@
 set -euo pipefail
 
 omarchy webapp remove "Qwen Chat" || true
-rm -f "$HOME/ai/run-llm.sh" "$HOME/ai/run-qwen4.sh" "$HOME/ai/model" "$HOME/.local/bin/claude-local"
+rm -f "$HOME/ai/run-llm.sh" "$HOME/ai/run-qwen4.sh" "$HOME/ai/model" "$HOME/ai/ctx" "$HOME/.local/bin/claude-local"
 rm -rf "$HOME/ai/llama.cpp"
 if [[ "${1:-}" == "--models" ]]; then
   rm -rf "$HOME/ai/models"

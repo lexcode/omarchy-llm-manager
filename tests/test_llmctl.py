@@ -103,9 +103,12 @@ class PiConfig(unittest.TestCase):
         with mock.patch.object(llmctl, "find_server", return_value=running), \
              mock.patch.object(llmctl, "server_ctx", return_value=99999), \
              mock.patch.object(llmctl, "with_state", return_value="cpu"), \
-             mock.patch.object(hw, "build_command", return_value=([], {"ctx": 32768})):
+             mock.patch.object(hw, "gpus", return_value=[]), \
+             mock.patch.object(hw, "ram_bytes", return_value=16 << 30), \
+             mock.patch.object(hw, "default_ctx", return_value=32768), \
+             mock.patch.object(hw, "build_command", side_effect=AssertionError("asks Vulkan")):
             self.assertEqual(llmctl.pi_ctx(q30), 99999)     # the running model: what the server says
-            self.assertEqual(llmctl.pi_ctx(q4b), 32768)     # just switched: what its next start will use
+            self.assertEqual(llmctl.pi_ctx(q4b), 32768)     # just switched: what its next start will use, no Vulkan probe
 
 
 DESKTOP = [{"id": "gpu0", "index": 0, "vendor": "amd", "name": "RX 9060 XT", "integrated": False,
@@ -189,6 +192,98 @@ class Status(unittest.TestCase):
         self.assertEqual(llmctl.saved_vulkan(llmctl.read_state(), DESKTOP), {})
 
 
+class ContextCard(unittest.TestCase):
+    """What `status` tells the slider, with nothing picked."""
+    ENTRY = hw.find_model("qwen4-35b-a3b")
+    KEY = "qwen4-35b-a3b|all"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.multiple(llmctl, STATE_DIR=self.dir.name,
+                                         STATE=os.path.join(self.dir.name, "energy.json"))
+        self.patch.start()
+        self.files = mock.patch.multiple(hw, CTX_FILE=os.path.join(self.dir.name, "ctx"),
+                                         ENV_FILE=os.path.join(self.dir.name, "llm.env"))
+        self.files.start()
+
+    def tearDown(self):
+        self.files.stop()
+        self.patch.stop()
+        self.dir.cleanup()
+
+    def status(self, model=None, ctx=65536, selected=None, free=4000, gpus=DESKTOP, started=0):
+        """`status` with `model` running at `ctx` (None: server off) and `selected` chosen."""
+        server = (None, [])
+        if model:
+            path = hw.find_model(model)["files"][0]["path"]
+            server = (42, ["llama-server", "-m", "/x/" + os.path.basename(path), "-c", str(ctx)])
+        entry = hw.find_model(selected) if selected else self.ENTRY
+        live = [dict(g, watts=None, vramUsedMiB=g["vramTotalMiB"] - free if g.get("metered", True) else None)
+                for g in gpus]
+        with mock.patch.object(llmctl, "find_server", return_value=server), \
+             mock.patch.object(hw, "gpus", return_value=gpus), \
+             mock.patch.object(hw, "vulkan_map", return_value={"gpu0": "Vulkan0", "gpu1": "Vulkan1"}), \
+             mock.patch.object(hw, "read_live", return_value=live), \
+             mock.patch.object(hw, "current_model", return_value=(entry, "")), \
+             mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
+             mock.patch.object(hw, "ram_available", return_value=16 * hw.GIB), \
+             mock.patch.object(hw, "chosen_ctx", return_value=(None, False)), \
+             mock.patch.object(llmctl, "mode_from_args", return_value="all"), \
+             mock.patch.object(llmctl, "started_at", return_value=started), \
+             mock.patch.object(llmctl, "health", return_value="ready"), \
+             mock.patch.object(llmctl, "idle_seconds", return_value=0), \
+             mock.patch.object(llmctl, "last_speed", return_value=None), \
+             mock.patch("builtins.print") as out:
+            llmctl.status(0, False)
+        return json.loads(out.call_args.args[0])["context"]
+
+    def remember(self, tokens):
+        llmctl.with_state(lambda st: st.update(mode="all", ctxBytes={self.KEY: hw.kv_bytes(self.ENTRY, tokens)}))
+
+    def test_another_models_server_is_not_measured_for_the_chosen_one(self):
+        ctx = self.status("qwen4-35b-a3b", selected="qwen3-8b")
+        self.assertEqual((ctx["running"], ctx["measured"]), (None, None))
+        self.assertFalse([k for k in llmctl.read_state().get("ctxBytes", {}) if k.startswith("qwen3-8b|")])
+
+    def test_automatic_while_running_shows_what_a_restart_would_use(self):
+        self.remember(131072)
+        hw.set_ctx(None)                                      # a pick removed after the start
+        ctx = self.status("qwen4-35b-a3b", ctx=8192, started=1)
+        self.assertEqual((ctx["running"], ctx["value"]), (8192, 65536))
+
+    def test_an_automatic_start_does_not_ask_for_a_restart(self):
+        for free in (4000, 0, 4000):                         # other programs come and go
+            ctx = self.status("qwen4-35b-a3b", ctx=65536, free=free)
+            self.assertEqual(ctx["value"], ctx["running"])
+
+    def test_off_with_a_small_measured_budget_stays_inside_it(self):
+        self.remember(8192)
+        ctx = self.status()
+        self.assertEqual((ctx["value"], ctx["limit"]), (8192, 8192))
+
+
+    def test_an_unmetered_card_is_not_measured_and_its_saved_budget_is_ignored(self):
+        cards = [dict(g, metered=False) for g in DESKTOP]
+        self.remember(8192)                                   # what the old code saved
+        ctx = self.status("qwen4-35b-a3b", ctx=8192, gpus=cards)
+        self.assertEqual((ctx["running"], ctx["measured"], ctx["estimate"]), (8192, None, True))
+        self.assertEqual(ctx["value"], 8192)                  # the running size
+        self.assertGreaterEqual(ctx["limit"], 8192)
+        self.assertEqual(llmctl.read_state()["ctxBytes"][self.KEY], hw.kv_bytes(self.ENTRY, 8192))   # not rewritten
+        self.assertEqual(self.status(gpus=cards)["value"], 65536)                                    # server off
+
+    def test_only_a_later_change_counts_against_a_running_server(self):
+        later = 4_000_000_000                                 # a server started after any file here
+        hw.set_ctx(None)
+        self.assertEqual(self.status("qwen4-35b-a3b", ctx=8192, started=later)["value"], 8192)
+        self.assertEqual(self.status("qwen4-35b-a3b", ctx=8192, started=1)["value"], 65536)
+
+    def test_hand_passed_context_wins_over_the_tools(self):
+        self.assertEqual(llmctl.ctx_from_args(["llama-server", "-c", "65536", "--jinja", "-c", "8192"]), 8192)
+        self.assertEqual(llmctl.ctx_from_args(["llama-server", "-c", "65536", "--ctx-size", "4096"]), 4096)
+        self.assertIsNone(llmctl.ctx_from_args(["llama-server", "-c"]))
+
+
 class ModelSwitch(unittest.TestCase):
     def test_refused_while_llm_model_picks_the_model(self):
         with mock.patch.object(hw, "downloaded", return_value=True), \
@@ -198,6 +293,36 @@ class ModelSwitch(unittest.TestCase):
             self.assertEqual(llmctl.set_model("qwen3-4b"), 1)       # non-zero: the card drops the pick
         saved.assert_not_called()
         self.assertIn("LLM_MODEL=qwen3-8b", "".join(c.args[0] for c in err.write.call_args_list))
+
+
+class CtxCommand(unittest.TestCase):
+    def saved(self, value):
+        with mock.patch.object(hw, "setting", return_value=None), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
+             mock.patch.object(hw, "set_ctx") as save, \
+             mock.patch.object(llmctl, "sync_pi_unless_running"):
+            self.assertEqual(llmctl.set_ctx(value), 0)
+        return save.call_args.args[0]
+
+    def test_a_value_between_steps_rounds_down_to_a_step(self):
+        self.assertEqual(self.saved("5000"), 4096)
+        self.assertEqual(self.saved("30000"), 24576)
+        self.assertEqual(self.saved("65536"), 65536)
+
+
+    def test_only_a_usable_llm_ctx_refuses_the_pick(self):
+        with mock.patch.object(hw, "setting", side_effect=lambda k, d=None: "32k" if k == "LLM_CTX" else d), \
+             mock.patch.object(hw, "gpus", return_value=DESKTOP), \
+             mock.patch.object(hw, "ram_bytes", return_value=31 * hw.GIB), \
+             mock.patch.object(hw, "set_ctx") as save, \
+             mock.patch.object(llmctl, "sync_pi_unless_running"):
+            self.assertEqual(llmctl.set_ctx("32768"), 0)
+        save.assert_called_once_with(32768)
+        with mock.patch.object(hw, "setting", return_value="32768"), \
+             mock.patch.object(hw, "set_ctx") as save, mock.patch("sys.stderr"):
+            self.assertEqual(llmctl.set_ctx("8192"), 1)
+        save.assert_not_called()
 
 
 class PiWhileRunning(unittest.TestCase):

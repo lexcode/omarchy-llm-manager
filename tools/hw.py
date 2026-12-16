@@ -27,6 +27,7 @@ AI = os.path.join(HOME, "ai")
 LLAMA_SERVER = os.path.join(AI, "llama.cpp", "llama-server")
 MODEL_DIR = os.path.join(AI, "models")
 MODEL_FILE = os.path.join(AI, "model")
+CTX_FILE = os.path.join(AI, "ctx")                  # the context picked on the widget's slider
 PENDING_FILE = os.path.join(AI, "model.pending")    # install.sh's pick while it downloads
 ENV_FILE = os.path.join(AI, "llm.env")
 VRAM_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache")),
@@ -42,7 +43,9 @@ VENDOR_WORDS = {"amd": ("amd", "radeon", "ati"),
                 "nvidia": ("nvidia", "geforce", "rtx", "gtx"),
                 "intel": ("intel",)}
 VENDOR_RE = {v: re.compile(r"\b(" + "|".join(ws) + r")\b") for v, ws in VENDOR_WORDS.items()}
-CTX_STEPS = (4096, 8192, 16384, 32768, 65536)
+CTX_STEPS = (4096, 8192, 16384, 32768, 65536)      # what an automatic start picks from
+SLIDER_STEPS = (4096, 8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 1048576)
+GPU_RESERVE = 768 * (1 << 20)
 
 
 # ---------- settings ---------------------------------------------------------
@@ -245,12 +248,13 @@ def gpus(probe=False):
         name = short_name(raw)
         vram = read_int(f"{dev}/mem_info_vram_total")
         vram_mib = vram // MIB if vram else None
-        apu = None
+        apu, smi_row = None, None
         if vendor == "nvidia":
             smi = _nvidia_smi()
             if nv_seen < len(smi):
-                name = short_name(smi[nv_seen]["name"])
-                vram_mib = smi[nv_seen]["total"] or vram_mib
+                smi_row = smi[nv_seen]
+                name = short_name(smi_row["name"])
+                vram_mib = smi_row["total"] or vram_mib
             nv_seen += 1
         elif vendor == "amd":
             apus = _kfd_apu_minors() if apus is None else apus
@@ -259,6 +263,8 @@ def gpus(probe=False):
         gtt = read_int(f"{dev}/mem_info_gtt_total")
         out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),
                     "integrated": integrated, "vramTotalMiB": vram_mib, "card": card, "slot": slot,
+                    "metered": bool(smi_row and smi_row["used"] is not None) if vendor == "nvidia"
+                               else os.path.exists(f"{dev}/mem_info_{'gtt' if integrated else 'vram'}_used"),
                     "gttMiB": gtt // MIB if gtt else None})
     fill_unknown_vram(out, probe)
     return out
@@ -280,7 +286,10 @@ def fill_unknown_vram(gpu_list, probe=False):
         return
     cache = _read_vram_cache()
     if probe or any(g["slot"] not in cache for g in missing):
-        fill_vram(gpu_list, list_vulkan_devices())
+        vdevs = list_vulkan_devices()
+        fill_vram(gpu_list, vdevs)
+        if not os.access(LLAMA_SERVER, os.X_OK):
+            return                  # llama-server isn't installed (yet): don't remember "unknown"
         # Also remembers a card Vulkan can't size (None), so the probe doesn't repeat every poll.
         cache.update({g["slot"]: g["vramTotalMiB"] for g in missing})
         try:
@@ -608,16 +617,131 @@ def interp(curve, x):
     return pts[-1][1]
 
 
-def context_size(entry, headroom):
+def chosen_ctx():
+    """(tokens, locked): LLM_CTX wins and locks the slider; else the slider's pick in ~/ai/ctx."""
     want = setting("LLM_CTX")
     if want and want.isdigit():
-        return int(want)
+        return int(want), True
+    saved = _read_id(CTX_FILE)
+    return (int(saved), False) if saved and saved.isdigit() and int(saved) > 0 else (None, False)
+
+
+def set_ctx(tokens):
+    """Save the slider's pick; None goes back to the automatic size. That is written too, not
+    deleted, so ctx_changed_at() sees it."""
+    with open(CTX_FILE + ".tmp", "w") as f:
+        f.write("auto\n" if tokens is None else f"{int(tokens)}\n")
+    os.replace(CTX_FILE + ".tmp", CTX_FILE)
+
+
+def ctx_changed_at():
+    """When the context choice last changed: the slider, or llm.env (LLM_CTX). 0 if never."""
+    times = [0]
+    for path in (CTX_FILE, ENV_FILE):
+        try:
+            times.append(os.path.getmtime(path))
+        except OSError:
+            pass
+    return max(times)
+
+
+def context_size(entry, headroom, cap=None, measured=False):
+    """`cap` (tokens) limits the slider's pick, and the automatic size too when it was `measured`
+    (an estimate is too rough to shrink that); LLM_CTX is the user's word and is never capped."""
+    want, locked = chosen_ctx()
+    if want:
+        want = min(want, ctx_steps(entry)[-1])
+        return want if locked or cap is None else min(want, max(cap, ctx_steps(entry)[0]))
     budget = max(0, headroom) * 0.6
-    fit = [c for c in CTX_STEPS if c <= entry.get("max_ctx", CTX_STEPS[-1]) and c * entry["kv_kib_per_token"] * 1024 <= budget]
+    top = entry.get("max_ctx", CTX_STEPS[-1])
+    if measured and cap is not None:
+        top = min(top, cap)
+    fit = [c for c in CTX_STEPS if c <= top and c * entry["kv_kib_per_token"] * 1024 <= budget]
     return fit[-1] if fit else CTX_STEPS[0]
 
 
-def build_command(mode, extra=()):
+def kv_bytes(entry, tokens):
+    return tokens * entry["kv_kib_per_token"] * 1024
+
+
+def ctx_steps(entry):
+    """The sizes the slider offers: up to what the model supports."""
+    top = entry.get("max_ctx", SLIDER_STEPS[-1])
+    return [c for c in SLIDER_STEPS if c <= top] or [SLIDER_STEPS[0]]
+
+
+def ctx_limit(entry, avail_bytes):
+    """The biggest slider step whose KV cache fits in `avail_bytes` (never below the smallest)."""
+    steps = ctx_steps(entry)
+    return max([c for c in steps if kv_bytes(entry, c) <= avail_bytes] or [steps[0]])
+
+
+def measurable(sel):
+    """Whether every card of `sel` reports the memory in use (Intel's don't), so that what fits
+    can be measured. A CPU run (no cards) always can."""
+    return all(g.get("metered", True) for g in sel)
+
+
+def live_ctx_budget(entry, sel, gpu_live, ram_available, running_ctx):
+    """Bytes the KV cache could use right now, from what is free: the running server's own cache
+    plus the free memory it could grow into. The cache sits with the GPU layers, so on a GPU run
+    it is the free VRAM (less GPU_RESERVE per card for compute buffers); on the CPU it is spare RAM.
+    None when a card doesn't say what is in use: unmeasured, not full and not empty."""
+    mine = kv_bytes(entry, running_ctx or 0)
+    cards = [g for g in gpu_live if g["id"] in {s["id"] for s in sel}]
+    if any(g["vramUsedMiB"] is None or not g["vramTotalMiB"] for g in cards):
+        return None
+    if cards and all(g["integrated"] for g in cards):
+        free = sum(max(0, (g["vramTotalMiB"] or 0) - (g["vramUsedMiB"] or 0)) for g in cards) * MIB - GPU_RESERVE
+    elif cards:
+        free = sum(max(0, ((g["vramTotalMiB"] or 0) - (g["vramUsedMiB"] or 0)) * MIB - GPU_RESERVE) for g in cards)
+    else:
+        free = ram_available - OS_RESERVE
+    return mine + max(0, free)
+
+
+def estimate_ctx_budget(entry, gpu_list, ram, mode):
+    """KV-cache bytes when nothing is running yet. The cache sits with the GPU layers, so on a GPU
+    run it is what the card(s) have left after the weights (most of them: part may sit in RAM);
+    on the CPU it is spare RAM. Rough on purpose: the first run replaces it with a measurement."""
+    cards = [g for g in selected(mode, gpu_list) if not g["integrated"]]
+    if not cards:
+        budget = max(0, capacity(gpu_list, ram, mode) - weights(entry)) * 0.6
+        room = igpu_room(entry, selected(mode, gpu_list))       # an iGPU is held to its GTT too
+        return budget if room is None else max(0, min(budget, room))
+    vram = sum((g["vramTotalMiB"] or 0) for g in cards) * MIB
+    return max(0, vram - min(weights(entry) * 1.05, vram * 0.9) - GPU_RESERVE * len(cards))
+
+
+def ram_available():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def default_ctx(entry, gpu_list, ram, mode, measured=None):
+    """The context a start would use for `mode` on this machine (the slider's pick, else automatic).
+    A pick made for another model or mode is held to what fits here: `measured` (bytes per
+    "model|mode", from earlier runs) or else the estimate. The automatic size obeys `measured` too."""
+    sel = selected(mode, gpu_list)
+    headroom = capacity(gpu_list, ram, mode) - weights(entry)
+    room = igpu_room(entry, sel)
+    if room is not None:
+        headroom = min(headroom, room)
+    # A budget saved for a card that can't be measured is not a measurement: ignore it.
+    avail = (measured or {}).get(f"{entry['id']}|{mode}") if measurable(sel) else None
+    known = avail is not None
+    if not known:
+        avail = estimate_ctx_budget(entry, gpu_list, ram, mode)
+    return context_size(entry, headroom, ctx_limit(entry, avail), known)
+
+
+def build_command(mode, extra=(), measured=None):
     """The full llama-server argv for `mode` on this machine. Returns (argv, info)."""
     gl = gpus(probe=True)
     ram = ram_bytes()
@@ -655,11 +779,7 @@ def build_command(mode, extra=()):
     if setting("LLM_THREADS"):      # llama.cpp already defaults to the physical core count
         argv += ["-t", setting("LLM_THREADS")]
 
-    headroom = capacity(gl, ram, mode) - weights(entry)
-    room = igpu_room(entry, sel)
-    if room is not None:                    # on an iGPU the context must fit in GTT too
-        headroom = min(headroom, room)
-    ctx = context_size(entry, headroom)
+    ctx = default_ctx(entry, gl, ram, mode, measured)
     s = entry["sampling"]
     argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
              "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),

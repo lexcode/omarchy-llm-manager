@@ -46,5 +46,15 @@
   "autostop.busy": "Working…",
   "notify.autostopped": "Stopped after %1 min idle. Saved about %2/hour.",
   "keepawake.on": "Keeping the PC awake",
-  "energy.note.estimated": "Estimated at %1 W: this machine has no power sensor for what's doing the work. %2 per kWh."
+  "energy.note.estimated": "Estimated at %1 W: this machine has no power sensor for what's doing the work. %2 per kWh.",
+  "context": "Context",
+  "context.value": "%1 tokens",
+  "context.cache": "cache %1 GB",
+  "context.free": "room for %1 GB",
+  "context.limit": "Memory limit reached: %1 is the most this PC can hold right now.",
+  "context.over": "Over the limit: only %1 fits in the memory free now. Lower it, or close what is using the GPU.",
+  "context.hint": "Applies the next time it starts. The top follows the memory free now.",
+  "context.estimate": "Estimated limit; it is measured while the server runs. Applies the next time it starts.",
+  "context.locked": "LLM_CTX in ~/ai/llm.env sets the context; remove it to choose here.",
+  "context.auto": "Automatic"
 }
