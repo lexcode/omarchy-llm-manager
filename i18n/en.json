@@ -53,8 +53,11 @@
   "context.free": "room for %1 GB",
   "context.limit": "Memory limit reached: %1 is the most this PC can hold right now.",
   "context.over": "Over the limit: only %1 fits in the memory free now. Lower it, or close what is using the GPU.",
+  "context.applies": "Applies the next time it starts.",
   "context.hint": "Applies the next time it starts. The top follows the memory free now.",
   "context.estimate": "Estimated limit; it is measured while the server runs. Applies the next time it starts.",
+  "context.estimateFits": "About %1 should fit (an estimate; it is measured while the server runs). Applies the next time it starts.",
+  "context.hintFits": "Up to %1 fits in the memory free now. Applies the next time it starts.",
   "context.locked": "LLM_CTX in ~/ai/llm.env sets the context; remove it to choose here.",
   "context.auto": "Automatic"
 }

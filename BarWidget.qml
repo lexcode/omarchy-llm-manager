@@ -596,8 +596,17 @@ BarWidget {
         Dim {
           width: parent.width
           wrapMode: Text.Wrap
-          text: strings.t(root.ctxInfo && root.ctxInfo.locked ? "context.locked"
-                          : root.ctxInfo && root.ctxInfo.estimate ? "context.estimate" : "context.hint")
+          // When memory is what stops the knob, say where.
+          text: {
+            var c = root.ctxInfo
+            if (!c) return ""
+            if (c.locked) return strings.t("context.locked")
+            // Running but loading (free memory not yet taken) or only guessed: no number to vouch for.
+            if (root.running && (c.estimate || root.info.health !== "ready")) return strings.t("context.applies")
+            if (c.memoryBound && c.estimate) return strings.t("context.estimateFits").arg(root.tokens(c.limit))
+            if (c.memoryBound && !root.ctxAtLimit) return strings.t("context.hintFits").arg(root.tokens(c.limit))
+            return strings.t(c.estimate ? "context.estimate" : "context.hint")
+          }
         }
         Button {
           bordered: true
