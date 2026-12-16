@@ -261,7 +261,18 @@ class ContextCard(unittest.TestCase):
         calls = []
         self.status("qwen4-35b-a3b", health=lambda: calls.append("health") or "ready",
                     on_read=lambda: calls.append("read"))
-        self.assertEqual(calls, ["health", "read"])
+        self.assertEqual(calls, ["health", "read", "health"])
+
+    def test_a_server_that_exits_during_the_reading_is_not_measured(self):
+        self.remember(8192)
+        answers = iter(["ready", "starting"])                 # gone by the time the memory was read
+        ctx = self.status("qwen4-35b-a3b", ctx=8192, free=16000, health=lambda: next(answers))
+        self.assertEqual((ctx["limit"], ctx["measured"]), (8192, None))
+        self.assertEqual(llmctl.read_state()["ctxBytes"][self.KEY], hw.kv_bytes(self.ENTRY, 8192))
+
+    def test_a_server_that_is_starting_or_failing_is_not_measured(self):
+        for health in ("starting", "error"):
+            self.assertIsNone(self.status("qwen4-35b-a3b", ctx=8192, health=health)["measured"], health)
 
     def test_automatic_while_running_shows_what_a_restart_would_use(self):
         self.remember(131072)

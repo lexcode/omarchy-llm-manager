@@ -101,7 +101,7 @@ def ctx_from_args(args):
     return int(v) if v and v.isdigit() else None
 
 
-def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed=False, ready=False):
+def context_info(entry, gpu_list, gpus_live, ram, ram_free, mode, running_ctx, st, changed=False, ready=False):
     """What the card's context slider needs. The limit follows the memory that is free right now
     once the server is ready (and is remembered for the next time it is off). While it loads, the
     weights aren't in memory yet, so what is free says nothing."""
@@ -109,7 +109,8 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed
     chosen, locked = hw.chosen_ctx()
     sel = hw.selected(mode, gpu_list)
     remembered = key in st.get("ctxBytes", {}) and hw.measurable(sel)
-    live = hw.live_ctx_budget(entry, sel, gpus_live, hw.ram_available(), running_ctx) if running_ctx and ready else None
+    loaded = bool(running_ctx) and ready
+    live = hw.live_ctx_budget(entry, sel, gpus_live, ram_free, running_ctx) if loaded else None
     if live is not None:
         avail, estimate = live, False
     elif remembered:
@@ -118,13 +119,12 @@ def context_info(entry, gpu_list, gpus_live, ram, mode, running_ctx, st, changed
         avail, estimate = hw.estimate_ctx_budget(entry, gpu_list, ram, mode), True
     # While running: the running size, until the choice changes after the start (a server started
     # with its own -c differs from what a start would use). A difference offers the restart.
-    value = running_ctx if running_ctx and not changed else \
-        hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
+    auto = hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
+    value = running_ctx if running_ctx and not changed else auto
     if estimate and not remembered and not chosen:
-        auto = value if ready or not running_ctx else \
-            hw.default_ctx(entry, gpu_list, ram, mode, st.get("ctxBytes"))
-        avail = max(avail, hw.kv_bytes(entry, auto))       # a guess must not call the automatic size too big
-    if estimate and running_ctx and ready:
+        # a guess must not call the automatic size too big (a loading server's own size doesn't count yet)
+        avail = max(avail, hw.kv_bytes(entry, value if loaded else auto))
+    if estimate and loaded:
         avail = max(avail, hw.kv_bytes(entry, running_ctx))   # it is loaded, so it fits
     return {"steps": hw.ctx_steps(entry), "limit": hw.ctx_limit(entry, avail), "chosen": chosen, "locked": locked,
             "value": value,
@@ -333,6 +333,9 @@ def status(extra_watts, light):
         if pid:
             out["health"] = health()        # before the memory is read: "ready" must cover the reading
         gpus = hw.read_live(gpu_list)
+        ram_free = hw.ram_available()
+        # Ask again after the reading: a server that exited meanwhile has freed its weights.
+        ready = out.get("health") == "ready" and health() == "ready"
         mode = out.get("mode")
         inuse = {g["id"] for g in hw.selected(mode, gpu_list)} if pid else set()
         for g in gpus:
@@ -346,9 +349,9 @@ def status(extra_watts, light):
             ctx_mode = out["mode"]
         elif hw.igpu_too_small(entry, hw.selected(ctx_mode, gpu_list)):
             ctx_mode = "cpu"                # a start falls back to the CPU here; so does the slider
-        out["context"] = context_info(entry, gpu_list, gpus, ram, ctx_mode, ctx_from_args(args) if same else None, st0,
+        out["context"] = context_info(entry, gpu_list, gpus, ram, ram_free, ctx_mode, ctx_from_args(args) if same else None, st0,
                                       changed=bool(pid) and hw.ctx_changed_at() > out["startedAt"],
-                                      ready=out.get("health") == "ready")
+                                      ready=ready)
         if pid:
             out["tokensPerSecond"] = last_speed()
             if out["health"] == "ready":
