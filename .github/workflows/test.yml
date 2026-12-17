@@ -1,0 +1,19 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The JSON the shell reads parses
+        run: |
+          python3 -c 'import json; json.load(open("manifest.json")); json.load(open("i18n/en.json")); json.load(open("config/models.json"))'
+      - run: python3 -m unittest discover -s tests
