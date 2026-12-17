@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cover.png" alt="LLM Manager: a brain with a chip between input and output arrows" width="720">
+</p>
+
 # LLM Manager
 
 An Omarchy bar widget (`lexcode.llm-manager`) that turns the local `llama-server`

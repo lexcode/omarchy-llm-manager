@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="45%" r="70%">
+      <stop offset="0" stop-color="#161b26"/><stop offset="1" stop-color="#07080c"/>
+    </radialGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2dd4a0"/><stop offset="1" stop-color="#2b9cf2"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a855f7"/><stop offset="1" stop-color="#f0689a"/>
+    </linearGradient>
+    <linearGradient id="chip" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffb347"/><stop offset="1" stop-color="#ff6a3d"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#e8ecf4"/><stop offset="1" stop-color="#8d96aa"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <g filter="url(#glow)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- left hemisphere -->
+    <path d="M640 80 C560 60 470 78 420 130 C360 140 320 190 330 245 C290 270 285 330 320 365 C310 410 345 450 395 455 C420 495 480 505 520 480 C545 505 600 500 612 470 L640 470 Z"
+          stroke="url(#left)" stroke-width="6" fill="#2dd4a0" fill-opacity="0.06"/>
+    <!-- right hemisphere -->
+    <path d="M640 80 C720 60 810 78 860 130 C920 140 960 190 950 245 C990 270 995 330 960 365 C970 410 935 450 885 455 C860 495 800 505 760 480 C735 505 680 500 668 470 L640 470 Z"
+          stroke="url(#right)" stroke-width="6" fill="#a855f7" fill-opacity="0.06"/>
+    <!-- left circuit traces + nodes -->
+    <g stroke="url(#left)" stroke-width="3">
+      <path d="M440 170 H510 L540 200 H590"/><path d="M360 250 H450 L480 280 H590"/>
+      <path d="M345 340 H430 L460 310"/><path d="M400 420 H500 L530 390 H590"/>
+      <path d="M520 130 V170"/><path d="M470 330 V390"/>
+    </g>
+    <g fill="#2dd4a0" stroke="none">
+      <circle cx="440" cy="170" r="6"/><circle cx="360" cy="250" r="6"/><circle cx="345" cy="340" r="6"/>
+      <circle cx="400" cy="420" r="6"/><circle cx="520" cy="130" r="5"/><circle cx="470" cy="390" r="5"/><circle cx="460" cy="310" r="5"/>
+    </g>
+    <!-- right circuit traces + nodes -->
+    <g stroke="url(#right)" stroke-width="3">
+      <path d="M840 170 H770 L740 200 H690"/><path d="M920 250 H830 L800 280 H690"/>
+      <path d="M935 340 H850 L820 310"/><path d="M880 420 H780 L750 390 H690"/>
+      <path d="M760 130 V170"/><path d="M810 330 V390"/>
+    </g>
+    <g fill="#f0689a" stroke="none">
+      <circle cx="840" cy="170" r="6"/><circle cx="920" cy="250" r="6"/><circle cx="935" cy="340" r="6"/>
+      <circle cx="880" cy="420" r="6"/><circle cx="760" cy="130" r="5"/><circle cx="810" cy="390" r="5"/><circle cx="820" cy="310" r="5"/>
+    </g>
+    <!-- cerebellum + stem -->
+    <path d="M560 480 C580 520 700 520 720 480" stroke="url(#left)" stroke-width="4"/>
+    <!-- arrows in/out -->
+    <path d="M520 300 H590 M570 284 L592 300 L570 316" stroke="url(#chip)" stroke-width="7"/>
+    <path d="M690 300 H760 M740 284 L762 300 L740 316" stroke="url(#chip)" stroke-width="7"/>
+  </g>
+  <!-- chip -->
+  <g filter="url(#glow)">
+    <g stroke="url(#chip)" stroke-width="3" stroke-linecap="round">
+      <path d="M618 262v-14M640 262v-14M662 262v-14M618 338v14M640 338v14M662 338v14"/>
+    </g>
+    <rect x="598" y="262" width="84" height="76" rx="9" fill="#1a1208" stroke="url(#chip)" stroke-width="5"/>
+    <rect x="616" y="278" width="48" height="44" rx="5" fill="url(#chip)" opacity="0.85"/>
+  </g>
+  <text x="640" y="610" text-anchor="middle" font-family="CaskaydiaMono Nerd Font, DejaVu Sans Mono, monospace"
+        font-size="58" font-weight="300" fill="url(#word)" letter-spacing="2">llm-manager</text>
+</svg>
