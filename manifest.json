@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "lexcode.llm-manager",
   "name": "LLM Manager",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "lexcode",
   "license": "MIT",
   "description": "Start and stop the local llama-server (~/ai/run-llm.sh) on the GPUs or CPU this machine has, pick a model that fits it, and see what it costs in electricity.",
