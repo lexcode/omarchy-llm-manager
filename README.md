@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cover.png" alt="llm-manager: the white brain icon from the bar, with a power trace of the model loading, answering and going idle" width="720">
+</p>
+
 # LLM Manager
 
 An Omarchy bar widget (`lexcode.llm-manager`) that turns the local `llama-server`
