@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/cover.png" alt="LLM Manager: a brain with a chip between input and output arrows" width="720">
+  <img src="assets/cover.png" alt="llm-manager: the white brain icon from the bar, with a power trace of the model loading, answering and going idle" width="720">
 </p>
 
 # LLM Manager
