@@ -759,10 +759,17 @@ def build_command(mode, extra=(), measured=None):
 
 def tensor_split(entry, sel):
     """LLM_TENSOR_SPLIT, else a split the model's catalog entry tuned for exactly these cards
-    (e.g. 52,48 for an RX 9060 XT + RTX 3060), else one proportional to VRAM."""
-    names = "+".join(g["name"] for g in sel)
-    return (setting("LLM_TENSOR_SPLIT") or entry.get("tensor_split", {}).get(names)
-            or ",".join(str(g["vramTotalMiB"] or 1) for g in sel))
+    (e.g. 52,48 for an RX 9060 XT + RTX 3060), else one proportional to VRAM. The kernel can list
+    the same cards in another order after a reboot, so a tuned split is matched card by card."""
+    forced = setting("LLM_TENSOR_SPLIT")
+    if forced:
+        return forced
+    names = [g["name"] for g in sel]
+    for cards, split in entry.get("tensor_split", {}).items():
+        share = list(zip(cards.split("+"), split.split(",")))
+        if sorted(n for n, _ in share) == sorted(names):
+            return ",".join(share.pop(next(i for i, (n, _) in enumerate(share) if n == name))[1] for name in names)
+    return ",".join(str(g["vramTotalMiB"] or 1) for g in sel)
 
 
 # ---------- other tools ------------------------------------------------------

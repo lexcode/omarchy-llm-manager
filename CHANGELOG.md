@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **All GPUs is back for machines with a discrete AMD card.** On some kernels, such as Omarchy's 7.3.8, the card was taken for integrated graphics, so the widget stopped offering to run on it together with another card, and picking it alone could fall back to the CPU.
+- **The GPU split tuned for a pair of cards is used again when they swap places.** The order of two cards can change after a reboot, and the tuned split was then skipped for one based on VRAM alone.
 
 ## 1.4.0
 

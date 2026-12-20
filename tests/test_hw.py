@@ -278,6 +278,11 @@ class Plans(unittest.TestCase):
         self.assertEqual(arg(argv, "--alias"), "qwen4")
         self.assertIn("per_layer_token_embd=CPU", argv)
 
+    def test_tuned_split_follows_the_cards_when_their_order_changes(self):
+        swapped = [gpu(0, "nvidia", "RTX 3060", 12288), gpu(1, "amd", "RX 9060 XT", 16304)]
+        argv, _ = build(swapped, 32, "all")
+        self.assertEqual((arg(argv, "--device"), arg(argv, "--tensor-split")), ("Vulkan1,Vulkan0", "48,52"))
+
     def test_other_gpu_pairs_split_by_vram(self):
         pair = [gpu(0, "nvidia", "RTX 4070", 12282), gpu(1, "nvidia", "RTX 3060", 12288)]
         self.assertEqual(arg(build(pair, 32, "all")[0], "--tensor-split"), "12282,12288")

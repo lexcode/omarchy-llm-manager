@@ -7,7 +7,7 @@
     "llama.cpp's own --fit to decide what goes on the GPU.",
     "args are extra llama-server flags this model needs. sampling is the vendor's recommended settings.",
     "alias is the model name clients (Pi, claude-local) send; it defaults to id.",
-    "tensor_split maps 'GPU+GPU' names (card order) to a split measured on those cards; other sets split by VRAM."
+    "tensor_split maps 'GPU+GPU' names to a split measured on those cards, in the same order; other sets split by VRAM."
   ],
   "models": [
     {
