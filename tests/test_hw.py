@@ -122,6 +122,15 @@ class Parsing(unittest.TestCase):
              mock.patch("builtins.open", mock.mock_open(read_data=kfd)):
             self.assertFalse(hw.gpus()[0]["integrated"])
 
+    def test_amd_name_tells_cards_with_one_pci_id_apart(self):
+        ids = "1.0.0\n7590,\tC0,\tAMD Radeon RX 9060 XT\n7590,\tC7,\tAMD Radeon RX 9060\n"
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("device", "0x7590"), ("revision", "0xc0"), ("ids", ids)):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            self.assertEqual(hw.short_name(hw._amd_name(d, os.path.join(d, "ids"))), "RX 9060 XT")
+            self.assertEqual(hw._amd_name(d, os.path.join(d, "missing")), "")
+
     def test_nvidia_smi_rows_survive_missing_readings(self):
         out = "NVIDIA GeForce RTX 3060, 12288, 9000, [N/A]\n"
         hw._nvidia_smi.cache_clear()

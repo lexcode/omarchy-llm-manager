@@ -126,6 +126,23 @@ def short_name(raw):
     return name or raw
 
 
+def _amd_name(dev, path="/usr/share/libdrm/amdgpu.ids"):
+    """The card's exact name from libdrm's list ('7590,\tC0,\tAMD Radeon RX 9060 XT'), or "". One PCI
+    id can cover several cards, which lspci then names together: 'Radeon RX 9050 / 9060 XT'."""
+    ids = (read_int(f"{dev}/device"), read_int(f"{dev}/revision"))
+    if None in ids:
+        return ""
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = [x.strip() for x in line.split(",", 2)]
+                if len(parts) == 3 and (parts[0].upper(), parts[1].upper()) == (f"{ids[0]:04X}", f"{ids[1]:02X}"):
+                    return parts[2]
+    except OSError:
+        pass
+    return ""
+
+
 def _num(text, kind):
     try:
         return kind(text)
@@ -227,6 +244,7 @@ def gpus(probe=False):
             nv_seen += 1
         elif vendor == "amd":
             apu = _amd_apu(dev)
+            name = short_name(_amd_name(dev)) or name
         integrated = is_integrated(vendor, raw, slot, vram_mib, apu)
         gtt = read_int(f"{dev}/mem_info_gtt_total")
         out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),
