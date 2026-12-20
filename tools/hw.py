@@ -165,41 +165,11 @@ def _pci_bus(slot):
     return int(m.group(1), 16) if m else None
 
 
-def _render_minor(dev):
-    try:
-        return next(int(d[7:]) for d in os.listdir(f"{dev}/drm") if re.fullmatch(r"renderD\d+", d))
-    except (OSError, StopIteration):
-        return None
-
-
-def _kfd_apu_minors():
-    """Render minors of the GPUs the AMD compute driver gives no memory of their own
-    (local_mem_size 0), which is how it describes an APU."""
-    base = "/sys/class/kfd/kfd/topology/nodes"
-    out = set()
-    try:
-        nodes = os.listdir(base)
-    except OSError:
-        return out
-    for n in nodes:
-        try:
-            with open(f"{base}/{n}/properties") as f:
-                p = dict(line.split()[:2] for line in f if len(line.split()) >= 2)
-            if int(p.get("simd_count", 0)) > 0 and int(p.get("local_mem_size", -1)) == 0:
-                out.add(int(p["drm_render_minor"]))
-        except (OSError, ValueError, KeyError):
-            continue
-    return out
-
-
-def _amd_apu(dev, apus):
-    """amdgpu's own `apu` flag where the kernel has it, else the compute driver's view.
-    None when neither says."""
+def _amd_apu(dev):
+    """amdgpu's own `apu` flag, None where the kernel has none (7.3.8 dropped it). The compute
+    driver's local_mem_size can't stand in for it: it reads 0 on discrete cards too."""
     flag = read_int(f"{dev}/apu")
-    if flag is not None:
-        return flag == 1
-    minor = _render_minor(dev)
-    return True if minor is not None and minor in apus else None
+    return None if flag is None else flag == 1
 
 
 def is_integrated(vendor, raw_name, slot, vram_mib, apu=None):
@@ -236,7 +206,6 @@ def gpus(probe=False):
     except OSError:
         return []
     nv_seen = 0
-    apus = None
     out = []
     for card in cards:
         dev = f"{base}/{card}/device"
@@ -257,8 +226,7 @@ def gpus(probe=False):
                 vram_mib = smi_row["total"] or vram_mib
             nv_seen += 1
         elif vendor == "amd":
-            apus = _kfd_apu_minors() if apus is None else apus
-            apu = _amd_apu(dev, apus)
+            apu = _amd_apu(dev)
         integrated = is_integrated(vendor, raw, slot, vram_mib, apu)
         gtt = read_int(f"{dev}/mem_info_gtt_total")
         out.append({"id": f"gpu{len(out)}", "index": len(out), "vendor": vendor, "name": name or vendor.upper(),

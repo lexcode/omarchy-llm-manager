@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **All GPUs is back on kernel 7.3.8.** A discrete AMD card was taken for integrated graphics there, so the widget stopped offering to run on it together with another card, and picking it alone could fall back to the CPU.
+
 ## 1.4.0
 
 - **Works on any machine, not only a two-GPU desktop.** The widget and the installer look at the CPU, RAM and GPUs they find, and suggest the biggest model in the catalog that fits. A laptop with only an integrated GPU runs on the CPU instead of crashing with a lost Vulkan device, and the card says so before you start.

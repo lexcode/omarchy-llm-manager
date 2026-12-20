@@ -106,6 +106,19 @@ class Parsing(unittest.TestCase):
                          ("Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M]", 24560), ("Device 7590", 16304)):
             self.assertFalse(hw.is_integrated("amd", raw, "0000:05:00.0", mib), raw)
 
+    def test_amd_card_without_the_apu_flag_stays_discrete(self):
+        # Kernel 7.3.8 has no `apu` file, and its compute driver gives an RX 9060 XT local_mem_size 0.
+        dev = "/sys/class/drm/card0/device"
+        ints = {f"{dev}/vendor": 0x1002, f"{dev}/mem_info_vram_total": 17095983104}
+        kfd = "simd_count 64\nlocal_mem_size 0\ndrm_render_minor 128\n"
+        dirs = {"/sys/class/drm": ["card0"], f"{dev}/drm": ["card0", "renderD128"],
+                "/sys/class/kfd/kfd/topology/nodes": ["1"]}
+        with mock.patch.object(hw, "read_int", ints.get), \
+             mock.patch.object(hw, "_lspci_name", return_value="Navi 44 [Radeon RX 9050 / 9060 XT]"), \
+             mock.patch("os.listdir", lambda p: dirs[p]), \
+             mock.patch("builtins.open", mock.mock_open(read_data=kfd)):
+            self.assertFalse(hw.gpus()[0]["integrated"])
+
     def test_nvidia_smi_rows_survive_missing_readings(self):
         out = "NVIDIA GeForce RTX 3060, 12288, 9000, [N/A]\n"
         hw._nvidia_smi.cache_clear()
