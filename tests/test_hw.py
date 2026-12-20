@@ -276,11 +276,12 @@ class Fit(unittest.TestCase):
 
 class Plans(unittest.TestCase):
     def test_desktop_keeps_the_tested_setup(self):
-        # The command the old run-qwen4.sh ran in "both" mode.
+        # The command the old run-qwen4.sh ran in "both" mode, but split by VRAM: its 52,48 ran the
+        # RTX 3060 out of memory at a 98k context and was no faster.
         argv, info = build(DESKTOP, 32, "all")
         self.assertEqual(info["model"], "qwen4-35b-a3b")
         self.assertEqual(arg(argv, "--device"), "Vulkan0,Vulkan1")
-        self.assertEqual(arg(argv, "--tensor-split"), "52,48")
+        self.assertEqual(arg(argv, "--tensor-split"), "16304,12288")
         self.assertNotIn("--n-cpu-moe", argv)
         self.assertNotIn("-t", argv)
         self.assertEqual(arg(argv, "-c"), "65536")
@@ -289,8 +290,8 @@ class Plans(unittest.TestCase):
 
     def test_tuned_split_follows_the_cards_when_their_order_changes(self):
         swapped = [gpu(0, "nvidia", "RTX 3060", 12288), gpu(1, "amd", "RX 9060 XT", 16304)]
-        argv, _ = build(swapped, 32, "all")
-        self.assertEqual((arg(argv, "--device"), arg(argv, "--tensor-split")), ("Vulkan1,Vulkan0", "48,52"))
+        entry = {"id": "x", "tensor_split": {"RX 9060 XT+RTX 3060": "52,48"}}
+        self.assertEqual((hw.tensor_split(entry, DESKTOP), hw.tensor_split(entry, swapped)), ("52,48", "48,52"))
 
     def test_other_gpu_pairs_split_by_vram(self):
         pair = [gpu(0, "nvidia", "RTX 4070", 12282), gpu(1, "nvidia", "RTX 3060", 12288)]

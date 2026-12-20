@@ -223,7 +223,7 @@ both).
 | `LLM_CTX` | Context size in tokens |
 | `LLM_THREADS` | CPU threads for generation (default: llama.cpp's own, the physical cores) |
 | `LLM_CPU_MOE` | `--n-cpu-moe` for models that have a curve |
-| `LLM_TENSOR_SPLIT` | e.g. `52,48`. Without it: the model's tuned split for these exact cards (Qwen4 on an RX 9060 XT + RTX 3060 uses `52,48`), else one proportional to VRAM |
+| `LLM_TENSOR_SPLIT` | e.g. `52,48`. Without it: the model's tuned split for these exact cards, if it has one, else one proportional to VRAM |
 
 ## Electricity metering
 

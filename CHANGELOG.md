@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **All GPUs is back for machines with a discrete AMD card.** On some kernels, such as Omarchy's 7.3.8, the card was taken for integrated graphics, so the widget stopped offering to run on it together with another card, and picking it alone could fall back to the CPU.
-- **The GPU split tuned for a pair of cards is used again when they swap places.** The order of two cards can change after a reboot, and the tuned split was then skipped for one based on VRAM alone.
+- **Qwen4 on an RX 9060 XT + RTX 3060 is split by VRAM,** like on any other pair. The split tuned for those cards was no faster, and ran the RTX 3060 out of memory at a 98k context.
 - **AMD cards show their exact name.** Some share an ID with another card, so an RX 9060 XT could be listed as an RX 9050, and miss the split tuned for it.
 
 ## 1.4.0
