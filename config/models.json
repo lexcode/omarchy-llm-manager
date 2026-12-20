@@ -1,18 +1,24 @@
 {
   "_comment": [
     "Models the installer can pick from, best first. tools/hw.py takes the first one that fits this machine:",
+    "A model listed after the smallest one is never suggested, only offered: Muse Glimmer is dense, so it is",
+    "slow without the VRAM to hold it, and the fit rule counts RAM too.",
     "weights * 1.1 + 1 GiB must fit in (RAM - 3 GiB) + the VRAM of the discrete GPUs it runs on.",
     "kv_kib_per_token is an f16 KV-cache estimate, used only to choose a context size.",
     "cpu_moe_curve is [VRAM GiB, --n-cpu-moe] points measured on real cards. Models without it rely on",
     "llama.cpp's own --fit to decide what goes on the GPU.",
     "args are extra llama-server flags this model needs. sampling is the vendor's recommended settings.",
     "alias is the model name clients (Pi, claude-local) send; it defaults to id.",
-    "tensor_split maps 'GPU+GPU' names (card order) to a split measured on those cards; other sets split by VRAM."
+    "tensor_split maps 'GPU+GPU' names to a split measured on those cards, in the same order; other sets split by VRAM.",
+    "optional files (draft) are downloaded only with install.sh --with, and used when they are on disk.",
+    "draft_args go with the draft file. sha256 is checked after a download. quant and arch are for the list."
   ],
   "models": [
     {
       "id": "qwen4-35b-a3b",
       "name": "Qwen4 35B-A3B",
+      "quant": "UD-IQ4_XS",
+      "arch": "qwen4exp (MoE)",
       "alias": "qwen4",
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
       "files": [
@@ -23,7 +29,6 @@
       "layers": 40,
       "kv_kib_per_token": 24,
       "cpu_moe_curve": [[12, 25], [16, 23], [24, 0]],
-      "tensor_split": { "RX 9060 XT+RTX 3060": "52,48" },
       "args": ["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"],
       "sampling": { "temp": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0 }
     },
@@ -31,6 +36,8 @@
       "id": "qwen3-30b-a3b",
       "max_ctx": 32768,
       "name": "Qwen3 30B-A3B (4-bit)",
+      "quant": "UD-Q4_K_XL",
+      "arch": "qwen3moe (MoE)",
       "repo": "unsloth/Qwen3-30B-A3B-GGUF",
       "files": [
         { "path": "Qwen3-30B-A3B-UD-Q4_K_XL.gguf", "size": 17715663424 }
@@ -44,6 +51,8 @@
       "id": "qwen3-30b-a3b-q3",
       "max_ctx": 32768,
       "name": "Qwen3 30B-A3B (3-bit)",
+      "quant": "UD-Q3_K_XL",
+      "arch": "qwen3moe (MoE)",
       "repo": "unsloth/Qwen3-30B-A3B-GGUF",
       "files": [
         { "path": "Qwen3-30B-A3B-UD-Q3_K_XL.gguf", "size": 13833048640 }
@@ -57,6 +66,8 @@
       "id": "qwen3-8b",
       "max_ctx": 40960,
       "name": "Qwen3 8B",
+      "quant": "UD-Q4_K_XL",
+      "arch": "qwen3",
       "repo": "unsloth/Qwen3-8B-GGUF",
       "files": [
         { "path": "Qwen3-8B-UD-Q4_K_XL.gguf", "size": 5135722304 }
@@ -70,6 +81,8 @@
       "id": "qwen3-4b",
       "max_ctx": 40960,
       "name": "Qwen3 4B",
+      "quant": "UD-Q4_K_XL",
+      "arch": "qwen3",
       "repo": "unsloth/Qwen3-4B-GGUF",
       "files": [
         { "path": "Qwen3-4B-UD-Q4_K_XL.gguf", "size": 2546341152 }
@@ -78,6 +91,26 @@
       "kv_kib_per_token": 144,
       "args": [],
       "sampling": { "temp": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0 }
+    },
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "name": "Muse Glimmer 1.5 30B",
+      "quant": "INT4 (Q4_K)",
+      "arch": "muse-glimmer",
+      "alias": "muse-glimmer",
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "files": [
+        { "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 15686273440,
+          "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91" },
+        { "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 1883980192, "optional": "draft",
+          "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2" }
+      ],
+      "layers": 52,
+      "kv_kib_per_token": 13,
+      "tensor_split": { "RX 9060 XT+RTX 3060": "52,48" },
+      "args": [],
+      "draft_args": ["--spec-type", "draft-dflash", "--spec-draft-n-max", "3"],
+      "sampling": { "temp": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0 }
     }
   ]
 }

@@ -13,7 +13,7 @@
   "action.openLog": "Log",
   "model": "Model",
   "model.tooBig": "too big for this machine",
-  "model.more": "More models: ./install.sh --list, then --model ID.",
+  "model.more": "Get more models",
   "model.locked": "LLM_MODEL in ~/ai/llm.env picks the model; remove it to switch here.",
   "mode.tooBig": "This model needs more memory than this choice leaves free. It may fail to load or swap.",
   "mode.cpuFallback": "This model is too big for the integrated GPU's shared memory, so it will run on the CPU.",

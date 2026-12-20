@@ -122,6 +122,15 @@ class Parsing(unittest.TestCase):
              mock.patch("builtins.open", mock.mock_open(read_data=kfd)):
             self.assertFalse(hw.gpus()[0]["integrated"])
 
+    def test_amd_name_tells_cards_with_one_pci_id_apart(self):
+        ids = "1.0.0\n7590,\tC0,\tAMD Radeon RX 9060 XT\n7590,\tC7,\tAMD Radeon RX 9060\n"
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("device", "0x7590"), ("revision", "0xc0"), ("ids", ids)):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            self.assertEqual(hw.short_name(hw._amd_name(d, os.path.join(d, "ids"))), "RX 9060 XT")
+            self.assertEqual(hw._amd_name(d, os.path.join(d, "missing")), "")
+
     def test_nvidia_smi_rows_survive_missing_readings(self):
         out = "NVIDIA GeForce RTX 3060, 12288, 9000, [N/A]\n"
         hw._nvidia_smi.cache_clear()
@@ -267,16 +276,22 @@ class Fit(unittest.TestCase):
 
 class Plans(unittest.TestCase):
     def test_desktop_keeps_the_tested_setup(self):
-        # The command the old run-qwen4.sh ran in "both" mode.
+        # The command the old run-qwen4.sh ran in "both" mode, but split by VRAM: its 52,48 ran the
+        # RTX 3060 out of memory at a 98k context and was no faster.
         argv, info = build(DESKTOP, 32, "all")
         self.assertEqual(info["model"], "qwen4-35b-a3b")
         self.assertEqual(arg(argv, "--device"), "Vulkan0,Vulkan1")
-        self.assertEqual(arg(argv, "--tensor-split"), "52,48")
+        self.assertEqual(arg(argv, "--tensor-split"), "16304,12288")
         self.assertNotIn("--n-cpu-moe", argv)
         self.assertNotIn("-t", argv)
         self.assertEqual(arg(argv, "-c"), "65536")
         self.assertEqual(arg(argv, "--alias"), "qwen4")
         self.assertIn("per_layer_token_embd=CPU", argv)
+
+    def test_tuned_split_follows_the_cards_when_their_order_changes(self):
+        swapped = [gpu(0, "nvidia", "RTX 3060", 12288), gpu(1, "amd", "RX 9060 XT", 16304)]
+        entry = {"id": "x", "tensor_split": {"RX 9060 XT+RTX 3060": "52,48"}}
+        self.assertEqual((hw.tensor_split(entry, DESKTOP), hw.tensor_split(entry, swapped)), ("52,48", "48,52"))
 
     def test_other_gpu_pairs_split_by_vram(self):
         pair = [gpu(0, "nvidia", "RTX 4070", 12282), gpu(1, "nvidia", "RTX 3060", 12288)]
@@ -322,6 +337,41 @@ class Plans(unittest.TestCase):
         just_weights = int(hw.weights(entry) * 1.15 / hw.MIB) + 1
         igpu = [dict(gpu(0, "amd", "Radeon 780M", 512, True), gttMiB=just_weights)]
         self.assertTrue(hw.igpu_too_small(entry, igpu))
+
+    def glimmer(self, extras=(), env=None, gpus=DESKTOP):
+        with mock.patch.object(hw, "on_disk", side_effect=lambda f: f.get("optional") in extras):
+            return build(gpus, 32, "all", env, model="muse-glimmer-1.5-30b")
+
+    def test_glimmer_loads_optional_files_only_when_they_are_there(self):
+        argv, info = self.glimmer()
+        self.assertEqual((info["model"], arg(argv, "--alias")), ("muse-glimmer-1.5-30b", "muse-glimmer"))
+        self.assertIn("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", arg(argv, "-m"))
+        self.assertNotIn("--mmproj", argv)
+        self.assertNotIn("--spec-draft-model", argv)
+        argv, _ = self.glimmer(("draft",))
+        self.assertIn("dflash-Muse", arg(argv, "--spec-draft-model"))
+        self.assertEqual(arg(argv, "--spec-type"), "draft-dflash")
+
+    def test_optional_files_do_not_count_as_missing(self):
+        entry = hw.find_model("muse-glimmer-1.5-30b")
+        with mock.patch.object(hw, "on_disk", side_effect=lambda f: not f.get("optional")):
+            self.assertTrue(hw.downloaded(entry))
+            self.assertEqual(hw.weights(entry), 15686273440)
+        with mock.patch.object(hw, "on_disk", side_effect=lambda f: bool(f.get("optional"))):
+            self.assertFalse(hw.downloaded(entry))
+
+    def test_settings_for_one_model_leave_the_others_alone(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hw, "ENV_FILE", os.path.join(d, "llm.env")):
+            with open(hw.ENV_FILE, "w") as f:
+                f.write("LLM_TENSOR_SPLIT@muse-glimmer-1.5-30b=60,40\nLLM_CTX@muse-glimmer-1.5-30b=16384\n"
+                        "LLM_ARGS@muse-glimmer-1.5-30b=-b 4096 -ub 1024\nLLM_THREADS=6\n")
+            argv, _ = self.glimmer()
+            self.assertEqual((arg(argv, "--tensor-split"), arg(argv, "-c"), arg(argv, "-ub"), arg(argv, "-t")),
+                             ("60,40", "16384", "1024", "6"))
+            argv, _ = build(DESKTOP, 32, "all")
+            self.assertEqual((arg(argv, "--tensor-split"), arg(argv, "-c"), arg(argv, "-ub"), arg(argv, "-t")),
+                             ("16304,12288", "65536", None, "6"))
+            self.assertEqual(arg(self.glimmer(env={"LLM_TENSOR_SPLIT": "1,1"})[0], "--tensor-split"), "1,1")
 
     def test_refuses_a_model_that_is_not_downloaded(self):
         with self.assertRaises(hw.ModelMissing):
