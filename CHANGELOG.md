@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **All GPUs is back on kernel 7.3.8.** A discrete AMD card was taken for integrated graphics there, so the widget stopped offering to run on it together with another card, and picking it alone could fall back to the CPU.
+- **All GPUs is back for machines with a discrete AMD card.** On some kernels, such as Omarchy's 7.3.8, the card was taken for integrated graphics, so the widget stopped offering to run on it together with another card, and picking it alone could fall back to the CPU.
 
 ## 1.4.0
 

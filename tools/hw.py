@@ -155,7 +155,7 @@ def _nvidia_smi():
 
 # lspci names of AMD integrated graphics: APU codenames, and the "Radeon 780M"-style brands.
 AMD_APU = re.compile(r"\b(kaveri|kabini|mullins|carrizo|stoney|bristol|raven|picasso|dali|pollock|renoir|"
-                     r"cezanne|lucienne|barcelo|rembrandt|mendocino|van gogh|raphael|phoenix|hawk point|"
+                     r"cezanne|lucienne|barcelo|rembrandt|mendocino|van ?gogh|raphael|phoenix|hawk ?point|"
                      r"strix|krackan|granite ridge)(?![a-z])|radeon \d{3,4}[ms]\b|radeon (vega )?graphics", re.I)
 
 
@@ -166,7 +166,7 @@ def _pci_bus(slot):
 
 
 def _amd_apu(dev):
-    """amdgpu's own `apu` flag, None where the kernel has none (7.3.8 dropped it). The compute
+    """amdgpu's own `apu` flag, None where the kernel has none (Omarchy's 7.3.8, for one). The compute
     driver's local_mem_size can't stand in for it: it reads 0 on discrete cards too."""
     flag = read_int(f"{dev}/apu")
     return None if flag is None else flag == 1

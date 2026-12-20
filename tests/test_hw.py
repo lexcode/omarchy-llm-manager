@@ -97,6 +97,8 @@ class Parsing(unittest.TestCase):
         self.assertTrue(hw.is_integrated("amd", "Strix Halo [Radeon Graphics / Radeon 8050S / Radeon 8060S]",
                                          "0000:c5:00.0", 98304))
         self.assertTrue(hw.is_integrated("amd", "Rembrandt [Radeon 680M]", "0000:e5:00.0", 4096))
+        for raw in ("HawkPoint1", "HawkPoint2", "VanGogh [AMD Custom GPU 0405]"):     # as pci.ids spells them
+            self.assertTrue(hw.is_integrated("amd", raw, "0000:c4:00.0", 4096), raw)
         self.assertTrue(hw.is_integrated("amd", "Device 1900", "0000:c5:00.0", 8192, apu=True))   # driver says so
         self.assertTrue(hw.is_integrated("amd", "Device 1234", "0000:05:00.0", 512))     # small carve-out
         self.assertFalse(hw.is_integrated("amd", "Navi 44 [Radeon RX 9060 XT]", "0000:05:00.0", 16304, apu=False))
@@ -107,7 +109,8 @@ class Parsing(unittest.TestCase):
             self.assertFalse(hw.is_integrated("amd", raw, "0000:05:00.0", mib), raw)
 
     def test_amd_card_without_the_apu_flag_stays_discrete(self):
-        # Kernel 7.3.8 has no `apu` file, and its compute driver gives an RX 9060 XT local_mem_size 0.
+        # Omarchy's kernel 7.3.8 has no `apu` file, and its compute driver gives an RX 9060 XT
+        # local_mem_size 0. The compute driver's files are faked so that reading them again fails here.
         dev = "/sys/class/drm/card0/device"
         ints = {f"{dev}/vendor": 0x1002, f"{dev}/mem_info_vram_total": 17095983104}
         kfd = "simd_count 64\nlocal_mem_size 0\ndrm_render_minor 128\n"

@@ -174,8 +174,8 @@ time it starts, so nothing needs editing when you change PCs or add a card.
 
 The default is `all` with two or more discrete GPUs, the one discrete GPU if
 there is exactly one, and `cpu` otherwise. A GPU counts as **integrated** (an
-APU's Vega, an Intel iGPU) when AMD reports under 3 GB of dedicated VRAM, or
-for Intel when it isn't an Arc. Integrated GPUs share system RAM, so they
+APU's Vega, an Intel iGPU) when AMD's driver or the GPU's name says so or it
+reports under 3 GB of dedicated VRAM, or for Intel when it isn't an Arc. Integrated GPUs share system RAM, so they
 add nothing to the memory budget and are never chosen by default; try one with
 `gpu0` and compare tok/s with `cpu`.
 
