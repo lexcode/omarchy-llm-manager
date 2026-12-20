@@ -11,6 +11,7 @@
 #   ./install.sh --yes            take the defaults without asking (also when there's no terminal)
 #   ./install.sh --list           show what fits this machine, and exit
 #   ./install.sh --model qwen3-8b install a specific model from config/models.json
+#   ./install.sh --model muse-glimmer-1.5-30b --with draft   also its optional file
 #   ./install.sh --mode cpu       run on: cpu, all, gpu0, gpu1, ... (see the list it prints)
 set -euo pipefail
 
@@ -29,15 +30,16 @@ if ! command -v python3 >/dev/null 2>&1; then
   omarchy pkg add python
 fi
 
-WANTED="" MODE="" ASK=1
+WANTED="" MODE="" WITH="" ASK=1
 [[ -t 0 ]] || ASK=0
 while (($#)); do
   case "$1" in
     --list)  "${CTL[@]}" models; exit 0 ;;
     --model) WANTED="${2:?--model needs an id (see --list)}"; shift 2 ;;
+    --with)  WITH="${2:?--with needs the optional file: draft}"; shift 2 ;;
     --mode)  MODE="${2:?--mode needs cpu, all, gpu0, ...}"; shift 2 ;;
     --yes)   ASK=0; shift ;;
-    *)       echo "usage: $0 [--list] [--yes] [--model ID] [--mode MODE]" >&2; exit 2 ;;
+    *)       echo "usage: $0 [--list] [--yes] [--model ID] [--with draft] [--mode MODE]" >&2; exit 2 ;;
   esac
 done
 
@@ -69,29 +71,40 @@ say "llama.cpp $LLAMA_BUILD"
 if [[ -x "$AI/llama.cpp/llama-server" ]] && "$AI/llama.cpp/llama-server" --version 2>&1 | grep -q "build ${LLAMA_BUILD#b}"; then
   echo "already installed"
 else
-  mkdir -p "$AI/llama.cpp"
-  tmp="$(mktemp -d)"
+  mkdir -p "$AI"
+  # Inside ~/ai, so that the swap below is a rename and can't stop halfway.
+  tmp="$(mktemp -d "$AI/llama.cpp.XXXXXX")"
   curl -fL --progress-bar -o "$tmp/llama.tar.gz" "$LLAMA_URL"
   tar -xzf "$tmp/llama.tar.gz" -C "$tmp"
-  rm -rf "$AI/llama.cpp" && mkdir -p "$AI/llama.cpp"
-  # The archive holds one top-level folder; its contents go into ~/ai/llama.cpp.
-  cp -a "$(find "$tmp" -name llama-server -printf '%h' -quit)"/. "$AI/llama.cpp/"
+  # The archive holds one top-level folder, which becomes ~/ai/llama.cpp.
+  new="$(find "$tmp" -name llama-server -printf '%h' -quit)"
+  if ! "$new/llama-server" --version >/dev/null 2>&1; then
+    echo "The new llama.cpp doesn't run on this machine; the installed one was left as it is." >&2
+    rm -rf "$tmp"
+    exit 1
+  fi
+  if [[ -d "$AI/llama.cpp" ]]; then
+    # Kept, so that a build that misbehaves can be undone without a download (see the README).
+    rm -rf "$AI/llama.cpp.old"
+    mv "$AI/llama.cpp" "$AI/llama.cpp.old"
+  fi
+  mv "$new" "$AI/llama.cpp"
   rm -rf "$tmp"
 fi
 
 # Reads `llmctl.py plan` into MODEL_ID, MODEL_NAME, MODEL_REPO, FITS, FILES and total.
 plan() {
   MODEL_ID="" MODEL_NAME="" MODEL_REPO="" FITS="" FILES=() total=0
-  local kind a b
-  while read -r kind a b; do
+  local kind a b c
+  while read -r kind a b c; do
     case "$kind" in
       model) MODEL_ID="$a" ;;
-      name)  MODEL_NAME="$a${b:+ $b}" ;;
+      name)  MODEL_NAME="$a${b:+ $b}${c:+ $c}" ;;
       repo)  MODEL_REPO="$a" ;;
       fits)  FITS="$a" ;;
-      file)  FILES+=("$a $b"); total=$((total + b)) ;;
+      file)  FILES+=("$a $b $c"); total=$((total + b)) ;;
     esac
-  done < <("${CTL[@]}" plan "$@")
+  done < <("${CTL[@]}" plan "$@" ${WITH:+--with "$WITH"})
   [[ -n "$MODEL_ID" ]]
 }
 
@@ -117,13 +130,19 @@ mkdir -p "$AI/models"
 # Remembered until the download finishes, so a re-run after an interruption offers it again.
 echo "$MODEL_ID" > "$AI/model.pending"
 for entry in "${FILES[@]}"; do
-  read -r path size <<<"$entry"
+  read -r path size sha <<<"$entry"
   dest="$AI/models/$(basename "$path")"
   if [[ -f "$dest" && "$(stat -c %s "$dest")" == "$size" ]]; then
     echo "$(basename "$path"): already downloaded"
   else
     echo "$(basename "$path")"
     curl -fL -C - --progress-bar -o "$dest" "$HF/$path"
+    if [[ "$sha" != - ]] && ! sha256sum --status -c <<<"$sha  $dest"; then
+      # At its full size a damaged file would pass for a finished download next time.
+      rm -f "$dest"
+      echo "$(basename "$path") doesn't match its checksum, so it was removed. Run this again to download it again." >&2
+      exit 1
+    fi
   fi
 done
 echo "$MODEL_ID" > "$AI/model"

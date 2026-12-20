@@ -11,7 +11,7 @@ the CPU it runs on, and tracks how much electricity it uses and what that costs.
 ![The LLM Manager popup open below its bar icon: the model is ready at 53.5 tok/s on both GPUs, drawing 70 W](preview.png)
 
 It also comes with an installer that sets up the server itself (llama.cpp and
-a Qwen model chosen to fit the machine) and a **Qwen Chat** launcher for the
+a Qwen model chosen to fit the machine, or [Muse Glimmer 1.5](#muse-glimmer-15) if you pick it) and a **Qwen Chat** launcher for the
 chat page. Nothing is tied to one PC: it looks at the CPU, RAM and GPUs it finds,
 so the same install works on a two-GPU desktop and on a laptop with only an
 integrated GPU. See [Hardware, models and run modes](#hardware-models-and-run-modes).
@@ -66,7 +66,7 @@ To check, run `vulkaninfo --summary`. Every card should be listed.
    `libnotify`, plus `vulkan-radeon` or `vulkan-intel` if you have that GPU.
    This goes through `omarchy pkg add`, so it may ask for your password.
 3. Downloads llama.cpp release **b13072** (the Vulkan build) into
-   `~/ai/llama.cpp`.
+   `~/ai/llama.cpp`. The build it replaces is kept in `~/ai/llama.cpp.old`.
 4. Asks which model to install. Press Enter for the default: the model you
    already have, or on a first install the suggestion. It downloads it into
    `~/ai/models` (2.5 to 33 GB). If a download is interrupted, run the script
@@ -135,8 +135,9 @@ shows the current power draw (or today's cost, or nothing; see settings).
   `http://127.0.0.1:8888`, shown when ready) and **Log** (opens a terminal
   following `~/ai/server.log`).
 - **Model:** the models you have downloaded; click one to switch. It applies
-  at the next start (or **Restart to apply** while it runs). To add one, run
-  `./install.sh --list` and then `./install.sh --model ID`.
+  at the next start (or **Restart to apply** while it runs). **Get more
+  models** opens the installer in a terminal: it lists what fits, downloads the
+  one you pick and makes it the model to run.
 - **Context:** a slider for how many tokens the model can read at once. Its top
   follows the memory that is free: estimated while the server is off, measured
   while it runs (Intel GPUs don't report used memory, so there it stays an
@@ -215,7 +216,9 @@ in the catalog (12 GiB card: 25, 16 GiB: 23, 24 GiB and up: 0), the values
 tested on the RX 9060 XT and RTX 3060 (~27.6 and ~21.8 tok/s alone, ~55 on
 both).
 
-**Overrides.** Put `KEY=VALUE` lines in `~/ai/llm.env` (or export them):
+**Overrides.** Put `KEY=VALUE` lines in `~/ai/llm.env` (or export them). To set
+one for a single model, add its id: `LLM_CTX@muse-glimmer-1.5-30b=32768`. All of
+them but `LLM_MODEL` can be set that way.
 
 | Key | Effect |
 |-----|--------|
@@ -223,7 +226,76 @@ both).
 | `LLM_CTX` | Context size in tokens |
 | `LLM_THREADS` | CPU threads for generation (default: llama.cpp's own, the physical cores) |
 | `LLM_CPU_MOE` | `--n-cpu-moe` for models that have a curve |
-| `LLM_TENSOR_SPLIT` | e.g. `52,48`. Without it: the model's tuned split for these exact cards, if it has one, else one proportional to VRAM |
+| `LLM_TENSOR_SPLIT` | e.g. `52,48`. Without it: the model's tuned split for these exact cards (Muse Glimmer on an RX 9060 XT + RTX 3060 uses `52,48`), else one proportional to VRAM. The order is the one `llmctl.py hw` lists the cards in |
+| `LLM_ARGS` | Extra `llama-server` flags, e.g. `-b 4096 -ub 1024` (batch size), `-ngl 40` (GPU layers), `-ctk q8_0 -ctv q8_0` (KV cache type), `-fa off` (flash attention). They come last, so they win |
+
+## Muse Glimmer 1.5
+
+Meta's 30B model for coding and agents, from Meta's own
+[GGUF repository](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
+It is a dense model, so every token goes through all of it: it wants to sit
+entirely in VRAM. It is never suggested on its own; you pick it.
+
+```bash
+./install.sh --model muse-glimmer-1.5-30b               # 15.7 GB
+./install.sh --model muse-glimmer-1.5-30b --with draft  # and its drafter, 1.9 GB
+```
+
+The optional drafter (Meta's DFlash-2) makes replies faster by speculative
+decoding. It is used whenever it is in `~/ai/models`; to turn it off, move it out
+of there and restart the server. Downloads are checked against their SHA-256.
+
+**Switching between Qwen and Glimmer.** Click the model in the widget and press
+**Restart to apply**, or run `tools/llmctl.py model muse-glimmer-1.5-30b` (or
+`qwen4-35b-a3b`) and restart. Both use the same address; only the model name
+changes (`muse-glimmer`, `qwen4`).
+
+**On two GPUs.** `all` puts part of the layers, and their share of the context, on
+each card. The cards' memory isn't pooled, and they work one after the other, so
+the second card adds room rather than speed. On an RX 9060 XT + RTX 3060 the
+split is `52,48`, measured for Glimmer. To try another for Glimmer alone, put this
+in `~/ai/llm.env`, in the order `llmctl.py hw` lists the cards:
+
+```
+LLM_TENSOR_SPLIT@muse-glimmer-1.5-30b=50,50
+```
+
+**Compared with Qwen4.** Measured with `tools/bench.py --ctx 98304 MODEL_ID` on an
+RX 9060 XT 16 GB + RTX 3060 12 GB with 32 GB of RAM, Vulkan, llama.cpp b13072, one
+run each, 20 December 2026. Glimmer had its drafter; Qwen4 has none here.
+
+| | Qwen4 35B-A3B | Muse Glimmer 1.5 30B |
+|---|---|---|
+| Run on / context | all / 98304 | all / 98304 |
+| Load | 166.5 s | 18.9 s |
+| First token, short prompt | 0.42 s | 1.13 s |
+| First token, long prompt | 2.25 s (3120 tokens) | 4.00 s (2479 tokens) |
+| Prompt speed | 1421 tok/s | 656 tok/s |
+| Generation speed (coding) | 54.5 tok/s | 34.6 tok/s |
+| Coding answer, total time | 7.7 s (400 tokens) | 12.5 s (400 tokens) |
+| Drafted tokens accepted | no drafter | 280 of 355 |
+| Peak VRAM, RTX 3060 | 11.1 GiB | 9.3 GiB |
+| Peak VRAM, RX 9060 XT | 11.5 GiB | 10.5 GiB |
+| Peak server RAM, without the mapped model file | 1.3 GiB | 1.1 GiB |
+| Tool call and answer correct | 10 of 10 | 10 of 10 |
+| JSON schema followed | yes | yes |
+
+Both got the same prompts, seeds, token limits and low reasoning effort, with
+greedy sampling (temperature 1.0 for the tool calls). The long prompt is the same
+text; the two count its tokens differently. The load times don't compare: they
+depend on how much of the file is already in the disk cache, and Qwen4 took 24 to
+167 s on this build. Qwen4 ran before the benchmark warmed up with a long prompt
+as well as a short one; its other runs on this build read prompts at 1354 and
+1446 tok/s. Without the drafter, Glimmer generated 19.5 tok/s in `llama-bench`.
+
+**Known limits**
+
+- Text only. Glimmer 1.5's image support needs a newer llama.cpp. b13548 has it,
+  but on the tested PC it crashed inside NVIDIA's driver (620.85.02) while shutting
+  down in 4 of 9 runs, with Qwen4 as well, so the installer stays on b13072.
+- Contexts past about 100k tokens are untested here.
+- The 4-bit context cache Meta describes needs a llama.cpp change that isn't
+  merged yet, so the cache is 16-bit: 13 KiB per token, about 1.2 GiB at 98k.
 
 ## Electricity metering
 
@@ -304,6 +376,7 @@ tools/llmctl.py hw                                   # what this machine has (JS
 tools/llmctl.py models                               # the catalog: fits, downloaded, suggested
 tools/llmctl.py modes [--model ID]                   # where it can run, and whether it fits there
 tools/llmctl.py ctx TOKENS|auto                      # context size for the next start
+tools/bench.py MODEL_ID [MODEL_ID...]                # compare models (stop the server first)
 ```
 
 `start` moves the previous log to `~/ai/server.log.1` and starts the server
@@ -340,6 +413,18 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
 - **Claude Code:** `claude-local` runs Claude Code against the local server,
   with the model name and context size the server reports. Plain `claude` is
   not affected. If the server isn't up yet, it tells you to start it.
+- **OpenCode:** add a provider to `~/.config/opencode/opencode.json`. The model
+  key is the name the server serves the model under (`qwen4`, `muse-glimmer`):
+
+  ```json
+  "provider": {
+    "llm-manager": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8888/v1" },
+      "models": { "qwen4": { "name": "Qwen4" }, "muse-glimmer": { "name": "Muse Glimmer 1.5" } }
+    }
+  }
+  ```
 - **Pi agent:** nothing to do. If Pi is installed (`~/.pi/agent` exists), its
   `llama-cpp` provider in `~/.pi/agent/models.json` is kept in step with the
   model: the installer writes it, and so does every start (widget or
@@ -377,8 +462,15 @@ The server also offers an OpenAI-compatible API at `http://127.0.0.1:8888/v1`.
 
 Change `LLAMA_BUILD` in `install.sh` to a release tag from the
 [releases page](https://github.com/ggml-org/llama.cpp/releases), then run
-`./install.sh`. If the new build misbehaves, set the old tag back and run it
-again.
+`./install.sh`. If the new build misbehaves, stop the server and put the one
+it replaced back:
+
+```bash
+mv ~/ai/llama.cpp ~/ai/llama.cpp.bad && mv ~/ai/llama.cpp.old ~/ai/llama.cpp
+```
+
+The next `./install.sh` installs the `LLAMA_BUILD` release again, so set the old
+tag there too if you want to stay on it.
 
 ## Files
 
@@ -389,6 +481,7 @@ again.
 | `tools/llmctl.py` | Finds the server, starts/stops it, reads GPU power, meters energy |
 | `tools/hw.py` | Detects CPU, RAM and GPUs; picks the model; builds the llama-server command |
 | `config/models.json` | The models the installer can choose from |
+| `tools/bench.py` | Benchmarks catalog models under the same conditions |
 | `tests/test_hw.py` | Simulates other machines against the planner (`python3 -m unittest discover -s tests`) |
 | `i18n/en.json` | UI strings |
 | `preview.png` | Screenshot for this README |
@@ -396,7 +489,7 @@ again.
 | `bin/run-llm.sh` | Launch script (calls `llmctl.py run`); installed to `~/ai/run-llm.sh` |
 | `bin/claude-local` | Claude Code on the local model; installed to `~/.local/bin/claude-local` |
 | `llmctl.py pi` | The Pi provider for the installed model (vision only with a projector, the server's real context); synced automatically when Pi is installed |
-| `~/ai/llama.cpp/` | llama.cpp binaries |
+| `~/ai/llama.cpp/` | llama.cpp binaries (`llama.cpp.old/` is the build before the last update) |
 | `~/ai/models/` | Model files |
 | `~/ai/model` | Id of the installed model |
 | `~/ai/ctx` | The context picked on the slider |

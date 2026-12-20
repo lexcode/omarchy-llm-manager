@@ -338,6 +338,41 @@ class Plans(unittest.TestCase):
         igpu = [dict(gpu(0, "amd", "Radeon 780M", 512, True), gttMiB=just_weights)]
         self.assertTrue(hw.igpu_too_small(entry, igpu))
 
+    def glimmer(self, extras=(), env=None, gpus=DESKTOP):
+        with mock.patch.object(hw, "on_disk", side_effect=lambda f: f.get("optional") in extras):
+            return build(gpus, 32, "all", env, model="muse-glimmer-1.5-30b")
+
+    def test_glimmer_loads_optional_files_only_when_they_are_there(self):
+        argv, info = self.glimmer()
+        self.assertEqual((info["model"], arg(argv, "--alias")), ("muse-glimmer-1.5-30b", "muse-glimmer"))
+        self.assertIn("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", arg(argv, "-m"))
+        self.assertNotIn("--mmproj", argv)
+        self.assertNotIn("--spec-draft-model", argv)
+        argv, _ = self.glimmer(("draft",))
+        self.assertIn("dflash-Muse", arg(argv, "--spec-draft-model"))
+        self.assertEqual(arg(argv, "--spec-type"), "draft-dflash")
+
+    def test_optional_files_do_not_count_as_missing(self):
+        entry = hw.find_model("muse-glimmer-1.5-30b")
+        with mock.patch.object(hw, "on_disk", side_effect=lambda f: not f.get("optional")):
+            self.assertTrue(hw.downloaded(entry))
+            self.assertEqual(hw.weights(entry), 15686273440)
+        with mock.patch.object(hw, "on_disk", side_effect=lambda f: bool(f.get("optional"))):
+            self.assertFalse(hw.downloaded(entry))
+
+    def test_settings_for_one_model_leave_the_others_alone(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hw, "ENV_FILE", os.path.join(d, "llm.env")):
+            with open(hw.ENV_FILE, "w") as f:
+                f.write("LLM_TENSOR_SPLIT@muse-glimmer-1.5-30b=60,40\nLLM_CTX@muse-glimmer-1.5-30b=16384\n"
+                        "LLM_ARGS@muse-glimmer-1.5-30b=-b 4096 -ub 1024\nLLM_THREADS=6\n")
+            argv, _ = self.glimmer()
+            self.assertEqual((arg(argv, "--tensor-split"), arg(argv, "-c"), arg(argv, "-ub"), arg(argv, "-t")),
+                             ("60,40", "16384", "1024", "6"))
+            argv, _ = build(DESKTOP, 32, "all")
+            self.assertEqual((arg(argv, "--tensor-split"), arg(argv, "-c"), arg(argv, "-ub"), arg(argv, "-t")),
+                             ("16304,12288", "65536", None, "6"))
+            self.assertEqual(arg(self.glimmer(env={"LLM_TENSOR_SPLIT": "1,1"})[0], "--tensor-split"), "1,1")
+
     def test_refuses_a_model_that_is_not_downloaded(self):
         with self.assertRaises(hw.ModelMissing):
             build(LAPTOP, 21.4, "cpu", model="qwen3-4b", on_disk={"qwen3-8b"})

@@ -14,8 +14,9 @@
   llmctl.py pi [--write|--sync]                  Pi agent provider for the installed model. --write merges it
                                                  into ~/.pi/agent/models.json; --sync does that only if Pi is
                                                  installed. start, run, mode and model sync it on their own.
-  llmctl.py plan [--model ID]                    the model files the installer should download (default:
-                                                 the installed model, else the suggestion)
+  llmctl.py plan [--model ID] [--with X,Y]       the model files the installer should download (default:
+                                                 the installed model, else the suggestion), with the
+                                                 optional ones named by --with (draft)
 
 MODE is cpu, all, or gpu0, gpu1, ... as listed by `llmctl.py hw`. The set depends on the machine.
 
@@ -106,7 +107,7 @@ def context_info(entry, gpu_list, gpus_live, ram, ram_free, mode, running_ctx, s
     once the server is ready (and is remembered for the next time it is off). While it loads, the
     weights aren't in memory yet, so what is free says nothing."""
     key = f"{entry['id']}|{mode}"
-    chosen, locked = hw.chosen_ctx()
+    chosen, locked = hw.chosen_ctx(entry)
     sel = hw.selected(mode, gpu_list)
     remembered = key in st.get("ctxBytes", {}) and hw.measurable(sel)
     loaded = bool(running_ctx) and ready
@@ -585,18 +586,24 @@ def unknown_model(model_id):
     return 2
 
 
-def plan(wanted):
-    """Lines for install.sh: `model ID`, `repo REPO`, `fits yes|no`, `file PATH SIZE`, and last
-    `name NAME` (the rest of the line, spaces included)."""
+def plan(wanted, extras=()):
+    """Lines for install.sh: `model ID`, `repo REPO`, `fits yes|no`, `file PATH SIZE SHA256` (- when
+    the catalog has no hash), and last `name NAME` (the rest of the line, spaces included)."""
     gl, ram = hw.gpus(probe=True), hw.ram_bytes()
     entry = hw.find_model(wanted) if wanted else hw.install_choice(gl, ram)
     if not entry:
         return unknown_model(wanted)
+    offered = [f["optional"] for f in entry["files"] if f.get("optional")]
+    if set(extras) - set(offered):
+        print(f"{entry['name']} has no optional '{', '.join(sorted(set(extras) - set(offered)))}'; "
+              f"it has: {', '.join(offered) or 'none'}", file=sys.stderr)
+        return 2
     print("model", entry["id"])
     print("repo", entry["repo"])
     print("fits", "yes" if hw.fits(entry, gl, ram) else "no")
     for f in entry["files"]:
-        print("file", f["path"], f["size"])
+        if not f.get("optional") or f["optional"] in extras:
+            print("file", f["path"], f["size"], f.get("sha256", "-"))
     print("name", entry["name"])
     return 0
 
@@ -609,8 +616,9 @@ def print_models():
     for m in r["catalog"]:
         tags = [t for t, on in (("suggested", m["suggested"]), ("installed", m["current"] and m["downloaded"]),
                                 ("downloaded", m["downloaded"] and not m["current"])) if on]
-        print(f"  {m['id']:18} {m['weightsGiB']:5.1f} GiB  {'fits' if m['fits'] else 'too big':8} "
-              f"{m['name']:24} {', '.join(tags)}")
+        tags += [f"{k} {'on' if on else 'not downloaded'}" for k, on in m["extras"].items()]
+        print(f"  {m['id']:20} {m['weightsGiB']:5.1f} GiB  {'fits' if m['fits'] else 'too big':8} "
+              f"{m['name']:24} {m['quant']:13} {m['arch']:18} {', '.join(tags)}")
 
 
 def print_modes(model_id):
@@ -645,13 +653,13 @@ def set_model(model_id):
 
 def set_ctx(value):
     """`ctx 65536` saves the slider's pick for the next start; `ctx auto` goes back to automatic."""
-    if hw.chosen_ctx()[1]:          # only a number locks; anything else is ignored by a start too
+    entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
+    if hw.chosen_ctx(entry)[1]:     # only a number locks; anything else is ignored by a start too
         print(f"LLM_CTX is set (environment or {hw.ENV_FILE}); remove it to choose the context here.", file=sys.stderr)
         return 1
     if value == "auto":
         hw.set_ctx(None)
     elif value.isdigit() and int(value) >= 1024:
-        entry, _ = hw.current_model(hw.gpus(), hw.ram_bytes())
         steps = hw.ctx_steps(entry)         # the slider only has steps: round down to one
         hw.set_ctx(max([c for c in steps if c <= int(value)] or [steps[0]]))
     else:
@@ -729,7 +737,7 @@ def main(argv):
     elif cmd == "pi":
         return pi(next((a for a in argv[2:] if a in ("--write", "--sync")), None))
     elif cmd == "plan":
-        return plan(option(argv, "--model"))
+        return plan(option(argv, "--model"), [x for x in (option(argv, "--with") or "").split(",") if x])
     else:
         print(__doc__, file=sys.stderr)
         return 2

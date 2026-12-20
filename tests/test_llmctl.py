@@ -1,5 +1,6 @@
 """Run with: python3 -m unittest discover -s tests
 Pi's models.json handling, against a temporary directory."""
+import io
 import json
 import os
 import stat
@@ -393,6 +394,23 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 2)
         run.assert_not_called()
         self.assertIn("available: gpu0, cpu", err)
+
+
+class Plan(unittest.TestCase):
+    def lines(self, *args):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch("sys.stderr"), \
+             mock.patch.object(hw, "gpus", return_value=[]):
+            return llmctl.plan(*args), out.getvalue().splitlines()
+
+    def test_optional_files_are_listed_only_when_asked_for(self):
+        _, out = self.lines("muse-glimmer-1.5-30b")
+        self.assertEqual([x.split()[1] for x in out if x.startswith("file ")], ["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"])
+        _, out = self.lines("muse-glimmer-1.5-30b", ["draft"])
+        self.assertEqual(len([x for x in out if x.startswith("file ")]), 2)
+        self.assertEqual(self.lines("qwen3-4b", ["draft"])[0], 2)
+
+    def test_every_file_line_has_a_hash_or_a_dash(self):
+        self.assertTrue(self.lines("qwen3-4b")[1][3].endswith(" -"))
 
 
 if __name__ == "__main__":

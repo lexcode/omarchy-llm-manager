@@ -431,7 +431,7 @@ BarWidget {
         }
       }
 
-      // model: the downloaded ones (install.sh --model ID adds more)
+      // model: the downloaded ones (Get more models adds to them)
       Column {
         width: parent.width
         spacing: Style.space(6)
@@ -470,7 +470,19 @@ BarWidget {
         Dim {
           width: parent.width
           wrapMode: Text.Wrap
-          text: strings.t(root.info.modelLocked ? "model.locked" : "model.more")
+          visible: !!root.info.modelLocked
+          text: strings.t("model.locked")
+        }
+        Button {
+          bordered: true
+          iconText: "󰇚"
+          text: strings.t("model.more")
+          // The installer lists what fits, downloads the one picked and makes it the model to run.
+          onClicked: {
+            Quickshell.execDetached(["xdg-terminal-exec", "--app-id=org.omarchy.llm-models", "--", "bash", "-c",
+                                     '"$0"; read -rp "Press Enter to close"', root.tool.replace("tools/llmctl.py", "install.sh")])
+            root.close()
+          }
         }
       }
 

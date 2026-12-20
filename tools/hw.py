@@ -8,17 +8,20 @@ builds the llama-server command line for a run mode:
   gpuN    one GPU, N counted in sysfs card order
   all     every discrete GPU (offered only when there are two or more)
 
-Overrides live in ~/ai/llm.env as KEY=VALUE lines (or in the environment):
+Overrides live in ~/ai/llm.env as KEY=VALUE lines (or in the environment). All but LLM_MODEL can
+be set for one model only, as KEY@MODEL_ID=VALUE:
   LLM_MODEL         model id from config/models.json
   LLM_CTX           context size in tokens
   LLM_THREADS       CPU threads for generation
   LLM_CPU_MOE       --n-cpu-moe for models that have a cpu_moe_curve
   LLM_TENSOR_SPLIT  e.g. 52,48 when running on several GPUs (a model can carry tuned splits for
                     known card pairs; otherwise the split follows VRAM)
+  LLM_ARGS          extra llama-server flags, e.g. -b 4096 -ub 1024
 """
 import json
 import os
 import re
+import shlex
 import subprocess
 from functools import lru_cache
 
@@ -65,6 +68,11 @@ def setting(key, default=None):
     except OSError:
         pass
     return default
+
+
+def model_setting(key, entry):
+    """`setting` for one model: the environment, then KEY@MODEL_ID in llm.env, then KEY."""
+    return os.environ.get(key) or setting(f"{key}@{entry['id']}") or setting(key)
 
 
 def read_int(path):
@@ -453,8 +461,21 @@ def catalog():
         return json.load(f)["models"]
 
 
+def on_disk(f):
+    """Whether a catalog file is in ~/ai/models at its full size."""
+    try:
+        return os.path.getsize(os.path.join(MODEL_DIR, os.path.basename(f["path"]))) == f["size"]
+    except OSError:
+        return False
+
+
+def model_files(entry):
+    """The files a start loads: the required ones, and the optional ones (install.sh --with) on disk."""
+    return [f for f in entry["files"] if not f.get("optional") or on_disk(f)]
+
+
 def weights(entry):
-    return sum(f["size"] for f in entry["files"])
+    return sum(f["size"] for f in model_files(entry))
 
 
 def capacity(gpu_list, ram, mode=None):
@@ -521,14 +542,8 @@ def pick_model(gpu_list, ram, wanted=None):
 
 
 def downloaded(entry):
-    """True when every file of `entry` is in ~/ai/models at its full size."""
-    for f in entry["files"]:
-        try:
-            if os.path.getsize(os.path.join(MODEL_DIR, os.path.basename(f["path"]))) != f["size"]:
-                return False
-        except OSError:
-            return False
-    return True
+    """True when every file `entry` can't run without is in ~/ai/models at its full size."""
+    return all(on_disk(f) for f in entry["files"] if not f.get("optional"))
 
 
 def install_choice(gpu_list, ram):
@@ -603,9 +618,9 @@ def interp(curve, x):
     return pts[-1][1]
 
 
-def chosen_ctx():
+def chosen_ctx(entry=None):
     """(tokens, locked): LLM_CTX wins and locks the slider; else the slider's pick in ~/ai/ctx."""
-    want = setting("LLM_CTX")
+    want = model_setting("LLM_CTX", entry) if entry else setting("LLM_CTX")
     if want and want.isdigit():
         return int(want), True
     saved = _read_id(CTX_FILE)
@@ -634,7 +649,7 @@ def ctx_changed_at():
 def context_size(entry, headroom, cap=None, measured=False):
     """`cap` (tokens) limits the slider's pick, and the automatic size too when it was `measured`
     (an estimate is too rough to shrink that); LLM_CTX is the user's word and is never capped."""
-    want, locked = chosen_ctx()
+    want, locked = chosen_ctx(entry)
     if want:
         want = min(want, ctx_steps(entry)[-1])
         return want if locked or cap is None else min(want, max(cap, ctx_steps(entry)[0]))
@@ -746,9 +761,12 @@ def build_command(mode, extra=(), measured=None):
 
     first = next(f for f in entry["files"] if not f.get("mmproj"))
     argv = [LLAMA_SERVER, "-m", os.path.join(MODEL_DIR, os.path.basename(first["path"]))]
-    for f in entry["files"]:
+    for f in model_files(entry):
+        path = os.path.join(MODEL_DIR, os.path.basename(f["path"]))
         if f.get("mmproj"):
-            argv += ["--mmproj", os.path.join(MODEL_DIR, os.path.basename(f["path"]))]
+            argv += ["--mmproj", path]
+        elif f.get("optional") == "draft":
+            argv += ["--spec-draft-model", path] + entry["draft_args"]
 
     if not sel:
         argv += ["--device", "none"]
@@ -759,17 +777,19 @@ def build_command(mode, extra=(), measured=None):
             argv += ["--tensor-split", tensor_split(entry, sel)]
         if real and entry.get("cpu_moe_curve"):
             vram_gib = sum((g["vramTotalMiB"] or 0) for g in real) / 1024
-            n = setting("LLM_CPU_MOE") or str(max(0, min(entry["layers"], round(interp(entry["cpu_moe_curve"], vram_gib)))))
+            n = model_setting("LLM_CPU_MOE", entry) or str(max(0, min(entry["layers"], round(interp(entry["cpu_moe_curve"], vram_gib)))))
             if n != "0":            # 0 is llama.cpp's default: leave the flag out
                 argv += ["--n-cpu-moe", n]
-    if setting("LLM_THREADS"):      # llama.cpp already defaults to the physical core count
-        argv += ["-t", setting("LLM_THREADS")]
+    threads = model_setting("LLM_THREADS", entry)
+    if threads:                     # llama.cpp already defaults to the physical core count
+        argv += ["-t", threads]
 
     ctx = default_ctx(entry, gl, ram, mode, measured)
     s = entry["sampling"]
     argv += ["-c", str(ctx), "-np", "1", "-fa", "on", "--jinja",
              "--temp", str(s["temp"]), "--top-p", str(s["top_p"]), "--top-k", str(s["top_k"]), "--min-p", str(s["min_p"]),
-             "--alias", alias(entry), "--host", "127.0.0.1", "--port", str(PORT)] + entry["args"] + list(extra)
+             "--alias", alias(entry), "--host", "127.0.0.1", "--port", str(PORT)] + entry["args"]
+    argv += shlex.split(model_setting("LLM_ARGS", entry) or "") + list(extra)     # last, so they win
     return argv, {"mode": mode, "requested": requested, "requestedKey": mode_key(requested, gl),
                   "vulkanBySlot": slot_map(vmap, gl), "model": entry["id"], "modelName": entry["name"], "fits": ok,
                   "ctx": ctx, "vulkan": vmap, "note": note}
@@ -777,9 +797,9 @@ def build_command(mode, extra=(), measured=None):
 
 def tensor_split(entry, sel):
     """LLM_TENSOR_SPLIT, else a split the model's catalog entry tuned for exactly these cards
-    (e.g. 52,48 for an RX 9060 XT + RTX 3060), else one proportional to VRAM. The kernel can list
+    (Muse Glimmer: 52,48 for an RX 9060 XT + RTX 3060), else one proportional to VRAM. The kernel can list
     the same cards in another order after a reboot, so a tuned split is matched card by card."""
-    forced = setting("LLM_TENSOR_SPLIT")
+    forced = model_setting("LLM_TENSOR_SPLIT", entry)
     if forced:
         return forced
     names = [g["name"] for g in sel]
@@ -794,7 +814,7 @@ def tensor_split(entry, sel):
 
 def pi_provider(entry, ctx):
     """The Pi agent provider for the local server, described from the installed model."""
-    vision = any(f.get("mmproj") for f in entry["files"])
+    vision = any(f.get("mmproj") for f in model_files(entry))
     return {"providers": {"llama-cpp": {
         "api": "openai-completions",
         "apiKey": "local",
@@ -830,6 +850,8 @@ def report(probe=True):
         "model": {"id": entry["id"], "name": entry["name"], "fits": ok, "weightsGiB": round(weights(entry) / GIB, 1)},
         "suggested": best["id"],
         "catalog": [{"id": m["id"], "name": m["name"], "weightsGiB": round(weights(m) / GIB, 1),
+                     "quant": m["quant"], "arch": m["arch"],
+                     "extras": {f["optional"]: on_disk(f) for f in m["files"] if f.get("optional")},
                      "fits": fits(m, gl, ram), "downloaded": downloaded(m),
                      "suggested": m["id"] == best["id"], "current": m["id"] == entry["id"]}
                     for m in catalog()],
